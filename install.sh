@@ -19,9 +19,12 @@
 #
 # --shared-mcp (opt-in, macOS, ADR 0013): one MCP server for every agent instead
 # of one per session. Installs the io.github.ekgardt.llm-wiki.mcp-http
-# LaunchAgent, exports LLMWIKI_MCP_TOKEN from the shell profile, and registers
-# the HTTP entry where an agent has none. An existing per-session entry is left
-# alone and the replacement is printed.
+# LaunchAgent, exports LLMWIKI_MCP_TOKEN from the shell profile for terminal
+# tools, and registers the HTTP entry where an agent has none. Apps started from
+# the Dock or by T3 Code never see that export (ADR 0015): Claude Code reads the
+# token file through a header helper, and Codex and Antigravity carry the token
+# in their private config. An existing per-session Claude or Codex entry is left
+# alone and the replacement is printed; Antigravity's own entry is replaced.
 #
 # Safe to re-run. Idempotent. Never overwrites user config without backup.
 
@@ -134,10 +137,11 @@ configure_codex_mcp() {
         'command = "uv"' \
         "args = [\"run\", \"--locked\", \"--no-sync\", \"--directory\", $vault_json, \"python\", \"scripts/mcp_server.py\"]")"
       if [ "$SHARED_MCP" -eq 1 ]; then
+        # Codex has no header helper, and no variable reaches it from T3 Code.
         block="$(printf '%s\n' \
           '[mcp_servers.llm-wiki]' \
           "url = \"$SHARED_MCP_URL\"" \
-          'bearer_token_env_var = "LLMWIKI_MCP_TOKEN"')"
+          "http_headers = { Authorization = \"Bearer $LLMWIKI_MCP_TOKEN\" }")"
       fi
       if [ -f "$config" ]; then
         cp -p "$config" "$config.bak"
@@ -148,6 +152,9 @@ configure_codex_mcp() {
         fi
       else
         printf '%s\n' "$block" > "$config"
+      fi
+      if [ "$SHARED_MCP" -eq 1 ]; then
+        chmod 600 "$config"
       fi
       return 0
       ;;
@@ -586,6 +593,14 @@ if [ "$SHARED_MCP" -eq 1 ]; then
   LLMWIKI_MCP_TOKEN="$(uv run --locked --no-sync --directory "$VAULT_ROOT" python \
     "$VAULT_ROOT/scripts/mcp_http.py" --print-token)" || fail "Shared MCP token could not be read"
   export LLMWIKI_MCP_TOKEN
+  SHARED_MCP_TOKEN_FILE="$(uv run --locked --no-sync --directory "$VAULT_ROOT" python -c \
+    'import sys; sys.path.insert(0, "scripts"); from mcp_endpoint import default_token_path; print(default_token_path())')" \
+    || fail "Shared MCP token path could not be resolved"
+  # The Claude entry reads the token file at each connection (ADR 0015).
+  CLAUDE_SHARED_JSON="$(uv run --locked --no-sync --directory "$VAULT_ROOT" python -c \
+    'import json, sys; sys.path.insert(0, "scripts"); from mcp_endpoint import client_entries; print(json.dumps(client_entries()["claude"]))')" \
+    || fail "Shared MCP entry for Claude Code could not be built"
+  CLAUDE_SHARED_JSON_QUOTED="$(printf '%q' "$CLAUDE_SHARED_JSON")"
   ok "Shared MCP server registered -> $SHARED_MCP_URL (token exported from $PROFILE)"
 fi
 
@@ -635,9 +650,11 @@ if command -v codex &>/dev/null; then
   if configure_codex_mcp "$VAULT_ROOT" "$CODEX_CONFIG"; then
     CODEX_MCP_READY=1
     ok "Codex MCP config verified: $CODEX_CONFIG"
-    if [ "$SHARED_MCP" -eq 1 ] && ! grep -q 'bearer_token_env_var = "LLMWIKI_MCP_TOKEN"' "$CODEX_CONFIG"; then
-      warn "Codex still starts its own MCP server; to share one, replace [mcp_servers.llm-wiki] with:"
-      warn "  url = \"$SHARED_MCP_URL\" and bearer_token_env_var = \"LLMWIKI_MCP_TOKEN\""
+    if [ "$SHARED_MCP" -eq 1 ] && ! grep -q '^http_headers = { Authorization = "Bearer ' "$CODEX_CONFIG"; then
+      warn "Codex does not reach the shared MCP server from apps; replace [mcp_servers.llm-wiki] with:"
+      warn "  url = \"$SHARED_MCP_URL\""
+      warn "  http_headers = { Authorization = \"Bearer <the token in $SHARED_MCP_TOKEN_FILE>\" }"
+      warn "  and keep $CODEX_CONFIG private: chmod 600 $CODEX_CONFIG"
     fi
   else
     mcp_exit=$?
@@ -679,9 +696,13 @@ fi
 # Antigravity — hooks are owned by the install transaction (step 6); the MCP
 # entry is added here when missing and never replaces someone else's.
 if [ "$ANTIGRAVITY_COUNT" -gt 0 ]; then
+  ANTIGRAVITY_SHARED_ARGS=()
+  if [ "$SHARED_MCP" -eq 1 ]; then
+    ANTIGRAVITY_SHARED_ARGS+=(--shared)
+  fi
   ANTIGRAVITY_RESULT="$(uv run --locked --no-sync --directory "$VAULT_ROOT" python \
     "$VAULT_ROOT/scripts/antigravity_install.py" mcp \
-    --home "$HOME" --root "$VAULT_ROOT" --uv-path "$UV_PATH" 2>/dev/null || echo '{}')"
+    --home "$HOME" --root "$VAULT_ROOT" --uv-path "$UV_PATH" ${ANTIGRAVITY_SHARED_ARGS[@]+"${ANTIGRAVITY_SHARED_ARGS[@]}"} 2>/dev/null || echo '{}')"
   ANTIGRAVITY_STATUS="$(python3 -c 'import json, sys; print(json.loads(sys.argv[1]).get("status", "unknown"))' "$ANTIGRAVITY_RESULT" 2>/dev/null || echo unknown)"
   case "$ANTIGRAVITY_STATUS" in
     active)
@@ -701,7 +722,6 @@ if [ "$CLAUDE_SETTINGS" -eq 1 ]; then
   # v4.0: MCP server config for Claude Code
   CLAUDE_MCP="$HOME/.claude.json"
   CLAUDE_MCP_STATE="$(claude_mcp_state "$CLAUDE_MCP" "$VAULT_ROOT")"
-  CLAUDE_SHARED_HEADER='Authorization: Bearer ${LLMWIKI_MCP_TOKEN}'
   if [ "$CLAUDE_MCP_STATE" = "missing" ] && [ "$SHARED_MCP" -eq 1 ]; then
     info "Adding shared MCP server config for Claude Code..."
     uv run --locked --no-sync --directory "$VAULT_ROOT" python -c \
@@ -715,18 +735,18 @@ if [ "$CLAUDE_SETTINGS" -eq 1 ]; then
     CLAUDE_MCP_STATE="current"
     ok "Claude MCP config: ~/.claude.json"
   elif [ "$CLAUDE_MCP_STATE" = "absent" ] && [ "$SHARED_MCP" -eq 1 ]; then
-    if command -v claude &>/dev/null && claude mcp add --scope user --transport http llm-wiki \
-        "$SHARED_MCP_URL" --header "$CLAUDE_SHARED_HEADER" >/dev/null 2>&1; then
+    if command -v claude &>/dev/null && claude mcp add-json --scope user llm-wiki \
+        "$CLAUDE_SHARED_JSON" >/dev/null 2>&1; then
       CLAUDE_MCP_STATE="shared"
       ok "Claude MCP server registered: llm-wiki (shared)"
     else
       warn "Existing ~/.claude.json found without llm-wiki; add it with:"
-      warn "  claude mcp add --scope user --transport http llm-wiki $SHARED_MCP_URL --header '$CLAUDE_SHARED_HEADER'"
+      warn "  claude mcp add-json --scope user llm-wiki $CLAUDE_SHARED_JSON_QUOTED"
     fi
   elif [ "$CLAUDE_MCP_STATE" = "current" ] && [ "$SHARED_MCP" -eq 1 ]; then
     warn "Claude Code still starts its own MCP server; to share one, run:"
     warn "  claude mcp remove --scope user llm-wiki"
-    warn "  claude mcp add --scope user --transport http llm-wiki $SHARED_MCP_URL --header '$CLAUDE_SHARED_HEADER'"
+    warn "  claude mcp add-json --scope user llm-wiki $CLAUDE_SHARED_JSON_QUOTED"
   elif [ "$CLAUDE_MCP_STATE" = "absent" ]; then
     # `~/.claude.json` is Claude Code's live state file and it writes to it
     # while running, so this must not read-modify-write it. Its own CLI adds
@@ -892,7 +912,7 @@ else
 fi
 echo "Maintenance:    $SCHEDULER_BACKEND (nightly 21:00 + weekly Sun 20:00)"
 if [ "$SHARED_MCP" -eq 1 ]; then
-  echo "Shared MCP:     LaunchAgent at login -> $SHARED_MCP_URL (restart the agent apps to read LLMWIKI_MCP_TOKEN)"
+  echo "Shared MCP:     LaunchAgent at login -> $SHARED_MCP_URL (restart the agent apps to connect)"
 fi
 echo "Code updates:   $(code_update_note "$VAULT_ROOT")"
 echo ""

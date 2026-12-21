@@ -49,15 +49,31 @@ def expected_entry(root: Path, uv_path: Path) -> dict[str, Any]:
     return {"command": str(uv_path), "args": server_args(root)}
 
 
+def is_shared_entry(entry: object) -> bool:
+    """The entry that reaches the one shared HTTP server with a bearer token (ADR 0015)."""
+    from mcp_endpoint import is_bearer_headers, is_shared_url
+
+    return (
+        isinstance(entry, Mapping)
+        and set(entry) == {"serverUrl", "headers"}
+        and is_shared_url(entry.get("serverUrl"))
+        and is_bearer_headers(dict(entry["headers"]) if isinstance(entry["headers"], Mapping) else None)
+    )
+
+
+def _is_stdio_entry(entry: Mapping[str, Any], root: Path) -> bool:
+    command = entry.get("command")
+    is_uv = isinstance(command, str) and Path(command).name in {"uv", "uv.exe"}
+    return is_uv and entry.get("args") == server_args(root)
+
+
 def entry_state(entry: object, root: Path) -> str:
-    """`current` when the entry starts this vault's server through some `uv`."""
+    """`current` when the entry starts this vault's server or reaches the shared one."""
     if entry is None:
         return "missing"
     if not isinstance(entry, Mapping):
         return "elsewhere"
-    command = entry.get("command")
-    is_uv = isinstance(command, str) and Path(command).name in {"uv", "uv.exe"}
-    if is_uv and entry.get("args") == server_args(root):
+    if _is_stdio_entry(entry, root) or is_shared_entry(entry):
         return "current"
     return "elsewhere"
 
@@ -86,6 +102,7 @@ def _servers(document: dict[str, Any]) -> dict[str, Any]:
 
 
 def _atomic_write(path: Path, value: bytes) -> None:
+    """mkstemp creates the file 0600, so the written config is the user's alone."""
     path.parent.mkdir(parents=True, exist_ok=True)
     descriptor, name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
     temporary = Path(name)
@@ -112,7 +129,25 @@ def mcp_state(gemini: Path, root: Path) -> str:
         return "invalid"
 
 
-def configure_mcp(gemini: Path, root: Path, uv_path: Path) -> str:
+def _wanted_entry(
+    current: object, root: Path, uv_path: Path, shared: dict[str, Any] | None
+) -> dict[str, Any] | None:
+    """The entry to write, or None to leave the installation as it is.
+
+    Never replaces someone else's entry. With the shared server it replaces
+    this vault's own: the stdio one it supersedes, or a shared one whose token
+    is no longer the server's.
+    """
+    if current is None:
+        return shared if shared is not None else expected_entry(root, uv_path)
+    if shared is None or entry_state(current, root) != "current" or current == shared:
+        return None
+    return shared
+
+
+def configure_mcp(
+    gemini: Path, root: Path, uv_path: Path, shared: dict[str, Any] | None = None
+) -> str:
     """Add the vault's entry when there is none; never replace someone else's."""
     path = mcp_config_path(gemini)
     try:
@@ -120,19 +155,23 @@ def configure_mcp(gemini: Path, root: Path, uv_path: Path) -> str:
         servers = _servers(document)
     except (OSError, ValueError):
         return "invalid"
-    state = entry_state(servers.get(SERVER_NAME), root)
-    if state != "missing":
-        return state
-    servers[SERVER_NAME] = expected_entry(root, uv_path)
+    current = servers.get(SERVER_NAME)
+    wanted = _wanted_entry(current, root, uv_path, shared)
+    if wanted is None:
+        return entry_state(current, root)
+    servers[SERVER_NAME] = wanted
     text = json.dumps(document, ensure_ascii=False, indent=2, allow_nan=False) + "\n"
     _atomic_write(path, text.encode("utf-8"))
     return "current"
 
 
-def configure_all(home: Path, root: Path, uv_path: Path) -> dict[str, object]:
+def configure_all(
+    home: Path, root: Path, uv_path: Path, shared: dict[str, Any] | None = None
+) -> dict[str, object]:
     found = installations(home)
     results = [
-        {"path": str(gemini), "mcp": configure_mcp(gemini, root, uv_path)} for gemini in found
+        {"path": str(gemini), "mcp": configure_mcp(gemini, root, uv_path, shared)}
+        for gemini in found
     ]
     if not results:
         status = "not_detected"
@@ -152,7 +191,21 @@ def _parser() -> argparse.ArgumentParser:
     mcp.add_argument("--home", type=Path, required=True)
     mcp.add_argument("--root", type=Path, required=True)
     mcp.add_argument("--uv-path", type=Path, required=True)
+    mcp.add_argument(
+        "--shared",
+        action="store_true",
+        help="reach the one shared HTTP server with its token instead (ADR 0015)",
+    )
     return parser
+
+
+def _shared_entry() -> dict[str, Any]:
+    from mcp_endpoint import read_token, token_entries
+
+    token = read_token()
+    if token is None:
+        raise SystemExit("the shared MCP server has no token yet; install it first")
+    return token_entries(token)["antigravity"]
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -160,7 +213,10 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "detect":
         print(json.dumps({"installations": [str(path) for path in installations(args.home)]}))
         return 0
-    result = configure_all(args.home.resolve(), args.root.resolve(), args.uv_path.resolve())
+    shared = _shared_entry() if args.shared else None
+    result = configure_all(
+        args.home.resolve(), args.root.resolve(), args.uv_path.resolve(), shared
+    )
     print(json.dumps(result, ensure_ascii=False, sort_keys=True))
     return 0
 

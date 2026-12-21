@@ -18,6 +18,14 @@ Versioning follows [Semantic Versioning](https://semver.org/).
   doctor degrades from 75% of it, and an oversized runtime file names itself and its
   size instead of saying "must be a bounded regular file".
 
+- **The shared MCP server works in apps on macOS** (ADR 0015). Apps started from
+  the Dock or by T3 Code never read the shell profile, so `LLMWIKI_MCP_TOKEN` was
+  empty, the server refused them, and each agent ran its own stdio server again.
+  `install.sh --shared-mcp` now registers Claude Code with a header helper that
+  reads `run/mcp-http/token`, and writes the token as a static header for Codex
+  and Antigravity, whose config files it keeps mode 0600. Antigravity's own stdio
+  entry is switched in place. `doctor` takes these entries as configured.
+
 ### Added
 
 - **The shared MCP server runs on macOS** (ADR 0013). `install.sh --shared-mcp`
