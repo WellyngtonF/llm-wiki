@@ -21,8 +21,22 @@ uv run --locked --no-sync --directory "$LLM_WIKI_ROOT" python \
 It installs and starts the `io.github.ekgardt.llm-wiki.mcp-http` LaunchAgent, which
 runs the server at login and again after a crash, and adds a marked block to the
 profile that exports `LLMWIKI_MCP_TOKEN` by reading `run/mcp-http/token`. Check it
-with `status`, remove it with `uninstall --profile ~/.zshrc`. Then do step 3, and
-restart the agent apps so they read the new variable.
+with `status`, remove it with `uninstall --profile ~/.zshrc`.
+
+That variable reaches only what starts from a terminal. An app started from the Dock
+or by T3 Code never reads the profile (ADR 0015), so on macOS step 3 differs:
+
+- Claude Code reads the token file at each connection through a header helper.
+  `scripts/mcp_http.py --client-config` prints the entry; register it with
+  `claude mcp add-json --scope user llm-wiki '<entry>'`.
+- Codex and Antigravity can only carry the token itself, in their config:
+  `http_headers = { Authorization = "Bearer <token>" }` in `~/.codex/config.toml`,
+  and `{"serverUrl": "http://127.0.0.1:47615/mcp", "headers": {"Authorization":
+  "Bearer <token>"}}` in each Antigravity `config/mcp_config.json`. Keep both files
+  private (`chmod 600`). The token survives restarts; if you delete the token file,
+  run `install.sh --shared-mcp` again to write the new one.
+
+Then restart the agent apps.
 
 ## 1. Start the server at logon (Windows)
 
@@ -61,7 +75,8 @@ survives restarts.
 `scripts/mcp_http.py --client-config` prints these entries. Each one replaces the
 `llm-wiki` entry that runs `scripts/mcp_server.py`.
 
-Claude Code, `~/.claude.json` under `mcpServers`:
+Claude Code, `~/.claude.json` under `mcpServers` (on macOS use the header-helper
+entry above instead):
 
 ```json
 "llm-wiki": {
@@ -72,7 +87,7 @@ Claude Code, `~/.claude.json` under `mcpServers`:
 ```
 
 Codex, `~/.codex/config.toml`. Delete `command`, `args` and the
-`[mcp_servers.llm-wiki.env]` table:
+`[mcp_servers.llm-wiki.env]` table. On macOS use the `http_headers` form above:
 
 ```toml
 [mcp_servers.llm-wiki]

@@ -89,7 +89,7 @@ resources). Native hooks, plugins, and wrappers are thin lifecycle adapters
 for events MCP cannot observe. Automatic health context is injected only when
 `doctor` reports degraded/error findings. One opt-in shared MCP server
 (`scripts/mcp_http.py`, stateless Streamable HTTP on literal loopback, bearer
-token in `LLMWIKI_MCP_TOKEN`) may serve every agent instead of one stdio server per
+token in `run/mcp-http/token`) may serve every agent instead of one stdio server per
 session; the `LLMWiki-McpHttp` logon task (Windows) or the
 `io.github.ekgardt.llm-wiki.mcp-http` LaunchAgent (macOS, ADR 0013) starts it and
 the nightly restarts it after an update. It answers MCP calls and nothing else —

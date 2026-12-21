@@ -837,6 +837,8 @@ graph-dependent code tools use bounded live extraction and label it incomplete.
   server writes its output to `logs/mcp-http.log` when it has no console. On macOS
   the opt-in LaunchAgent `io.github.ekgardt.llm-wiki.mcp-http` runs it at login, and
   a marked shell-profile block exports the token by reading that file (ADR 0013).
+  Claude Code reads the file through a header helper; Codex and Antigravity carry
+  the token in their own config, kept mode 0600 (ADR 0015).
 - `cache/cognee/` — retired disposable legacy cache. It has no supported reader and
   is never removed automatically.
 

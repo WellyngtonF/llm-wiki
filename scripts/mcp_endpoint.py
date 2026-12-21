@@ -22,8 +22,11 @@ DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 47615
 MCP_ENDPOINT_PATH = "/mcp"
 SHUTDOWN_PATH = "/admin/shutdown"
-# The clients read the bearer token from this user environment variable, so no
-# agent configuration file holds the secret.
+# On Windows the clients read the bearer token from this user environment
+# variable, which every process inherits. On macOS an app started from the Dock
+# or by T3 Code never sees a shell profile export, so there Claude reads the
+# token file through a header helper and Codex and Antigravity carry the token
+# in their private config (ADR 0015).
 TOKEN_ENV = "LLMWIKI_MCP_TOKEN"
 # How each client spells "the bearer token from TOKEN_ENV" in its own config.
 CLAUDE_AUTHORIZATION = f"Bearer ${{{TOKEN_ENV}}}"
@@ -62,15 +65,46 @@ def default_token_path() -> Path:
     return Path(STATE_DIR) / "mcp-http" / "token"
 
 
-def client_entries(host: str = DEFAULT_HOST, port: int = DEFAULT_PORT) -> dict:
-    """The `llm-wiki` entry each client registers to reach the shared server."""
+def claude_headers_helper(token_path: Path) -> str:
+    """A shell command that prints Claude Code's request headers from the token file.
+
+    Claude Code runs it at every connection, so the token never sits in
+    `~/.claude.json` and no environment variable has to reach the app.
+    """
+    import shlex
+
+    quoted = shlex.quote(str(token_path))
+    return f"printf '{{\"Authorization\": \"Bearer %s\"}}' \"$(tr -d '[:space:]' < {quoted})\""
+
+
+def bearer_headers(token: str) -> dict[str, str]:
+    return {"Authorization": f"Bearer {token}"}
+
+
+def is_bearer_headers(headers: object) -> bool:
+    """True for exactly one non-empty `Authorization: Bearer <token>` header."""
+    if not isinstance(headers, dict) or set(headers) != {"Authorization"}:
+        return False
+    value = headers["Authorization"]
+    return isinstance(value, str) and value.startswith("Bearer ") and bool(value[7:].strip())
+
+
+def client_entries(
+    host: str = DEFAULT_HOST, port: int = DEFAULT_PORT, token_path: Path | None = None
+) -> dict:
+    """The `llm-wiki` entry each client registers to reach the shared server.
+
+    None of them holds the token: see `token_entries` for the clients that can
+    only carry it in their config.
+    """
     url = endpoint_url(host, port)
+    if os.name == "nt":
+        claude = {"type": "http", "url": url, "headers": {"Authorization": CLAUDE_AUTHORIZATION}}
+    else:
+        path = token_path if token_path is not None else default_token_path()
+        claude = {"type": "http", "url": url, "headersHelper": claude_headers_helper(Path(path))}
     return {
-        "claude": {
-            "type": "http",
-            "url": url,
-            "headers": {"Authorization": CLAUDE_AUTHORIZATION},
-        },
+        "claude": claude,
         "codex": {"url": url, "bearer_token_env_var": TOKEN_ENV},
         "opencode": {
             "type": "remote",
@@ -79,6 +113,25 @@ def client_entries(host: str = DEFAULT_HOST, port: int = DEFAULT_PORT) -> dict:
             "enabled": True,
         },
     }
+
+
+def token_entries(token: str, host: str = DEFAULT_HOST, port: int = DEFAULT_PORT) -> dict:
+    """Entries for the clients with no header helper: the token sits in their config.
+
+    Codex and Antigravity read neither a command nor a file for a header, and on
+    macOS no environment variable reaches them (ADR 0015). Their config files
+    are private to the user; the installer keeps them so.
+    """
+    url = endpoint_url(host, port)
+    return {
+        "codex": {"url": url, "http_headers": bearer_headers(token)},
+        "antigravity": {"serverUrl": url, "headers": bearer_headers(token)},
+    }
+
+
+def read_token(token_path: Path | None = None) -> str | None:
+    """The shared server's token, or None when it has not been minted yet."""
+    return _read_token(Path(token_path) if token_path is not None else default_token_path())
 
 
 def _read_token(token_path: Path) -> str | None:

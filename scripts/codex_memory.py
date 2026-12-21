@@ -703,14 +703,18 @@ def _mcp_expected_args(vault_root: Path) -> list[str]:
 
 
 def _is_shared_server_entry(table: dict[str, Any]) -> bool:
-    """The entry that reaches the one shared HTTP server instead (ADR 0008)."""
-    from mcp_endpoint import TOKEN_ENV, is_shared_url
+    """The entry that reaches the one shared HTTP server instead (ADR 0008).
 
-    return (
-        "command" not in table
-        and is_shared_url(table.get("url"))
-        and table.get("bearer_token_env_var") == TOKEN_ENV
-    )
+    The token comes from the environment variable or, on macOS where no
+    variable reaches an app T3 Code starts, from a static header (ADR 0015).
+    """
+    from mcp_endpoint import TOKEN_ENV, is_bearer_headers, is_shared_url
+
+    if "command" in table or not is_shared_url(table.get("url")):
+        return False
+    from_environment = table.get("bearer_token_env_var") == TOKEN_ENV and "http_headers" not in table
+    from_header = "bearer_token_env_var" not in table and is_bearer_headers(table.get("http_headers"))
+    return from_environment or from_header
 
 
 def _mcp_entry_state(table: dict[str, Any], vault_root: Path) -> str:
