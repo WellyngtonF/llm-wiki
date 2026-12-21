@@ -85,6 +85,7 @@ from evidence_resolver import (  # noqa: E402
     pending_daily_pieces,
     split_daily_piece,
 )
+from knowledge_tree import knowledge_tree_precondition, live_knowledge_pages  # noqa: E402
 from llm_client import (  # noqa: E402
     call_candidate,
     call_ceiling,
@@ -545,11 +546,7 @@ def _knowledge_targets(
 
 
 def _live_knowledge_pages() -> list[Path]:
-    if not KNOWLEDGE.exists():
-        return []
-    return [
-        path for path in sorted(KNOWLEDGE.rglob("*.md")) if "archive" not in path.parts
-    ]
+    return live_knowledge_pages(KNOWLEDGE)
 
 
 def compile_source_identity(logical_path: str, source_sha256: str) -> str:
@@ -4466,8 +4463,13 @@ class _ApplyPlan:
     # -- the pages themselves ------------------------------------------------
 
     def _build_changes(self) -> None:
+        # One digest for every page read, not one hash each: the ledger keeps
+        # each transaction for good (ADR 0014). A page this compile writes still
+        # gets its own precondition where its change is built.
         self.preconditions = {
-            item.logical_path: item.sha256 for item in self.inputs.targets
+            "knowledge_tree": knowledge_tree_precondition(
+                {item.logical_path: item.sha256 for item in self.inputs.targets}
+            )
         }
         if self.claim_tree_manifest is not None:
             self.preconditions["claim_tree_manifest"] = self.claim_tree_manifest

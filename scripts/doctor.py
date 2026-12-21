@@ -91,7 +91,11 @@ MAX_INDEX_DB_BYTES = 1024 * 1024 * 1024
 # A runtime lock file doctor reads (state and index locks); installer locks are bounded at 1 KiB.
 MAX_LOCK_BYTES = 4096
 MAX_QUEUE_RESULT_BYTES = 8 * 1024 * 1024
-MAX_OPERATIONAL_DB_BYTES = 256 * 1024 * 1024
+MAX_OPERATIONAL_DB_BYTES = reliable_memory.MAX_OPERATIONAL_DB_BYTES
+MAX_COORDINATOR_DB_BYTES = reliable_memory.MAX_COORDINATOR_DB_BYTES
+# Three quarters of the ledger's bound: the point at which a person is told, so
+# the bound itself is never how anyone learns of it (ADR 0014).
+COORDINATOR_DB_WARNING_BYTES = MAX_COORDINATOR_DB_BYTES * 3 // 4
 MAX_OPERATIONAL_ROWS = 10_000
 MAX_RUNTIME_ENTRIES = 10_000
 LOCK_STALE_SECONDS = 10 * 60
@@ -1203,7 +1207,9 @@ def _scan_transaction_database(
     vault_root: Path | None = None,
 ) -> dict | None:
     """Fill in the counters; return a result only when the schema is incomplete."""
-    with _readonly_database(path, state_root, deadline=deadline) as database:
+    with _readonly_database(
+        path, state_root, max_bytes=MAX_COORDINATOR_DB_BYTES, deadline=deadline
+    ) as database:
         if _deadline_reached(deadline):
             raise TimeoutError("transaction check deadline")
         tables = _tables(database, deadline)
@@ -1731,7 +1737,32 @@ def _unusable_transaction_database(
         return _missing_transaction_database(path, state_root, details, deadline)
     if kind != "regular":
         return _unreadable_transactions(details, "Transaction database is unsafe.")
+    size = path.lstat().st_size
+    details["database_bytes"] = size
+    if size > MAX_COORDINATOR_DB_BYTES:
+        return _unreadable_transactions(
+            details,
+            f"Transaction database is {size} bytes, over its "
+            f"{MAX_COORDINATOR_DB_BYTES}-byte bound: every Markdown writer is refused. "
+            "See docs/adr/0014-the-transaction-ledger-is-permanent.md.",
+        )
     return None
+
+
+def _ledger_size_verdict(result: dict) -> dict:
+    """A ledger nearing its bound degrades a healthy check, and says why."""
+    size = result["details"].get("database_bytes", 0)
+    if result["status"] != "ok" or size < COORDINATOR_DB_WARNING_BYTES:
+        return result
+    percent = size * 100 // MAX_COORDINATOR_DB_BYTES
+    return _result(
+        "transactions",
+        "degraded",
+        f"Transaction database is {size} bytes, {percent}% of its "
+        f"{MAX_COORDINATOR_DB_BYTES}-byte bound; past the bound every Markdown "
+        "writer is refused. See docs/adr/0014-the-transaction-ledger-is-permanent.md.",
+        result["details"],
+    )
 
 
 def _transaction_check(
@@ -1757,7 +1788,7 @@ def _transaction_check(
         return _unreadable_transactions(details, "Transaction state is unreadable.")
     if incomplete is not None:
         return incomplete
-    return _transaction_result(details, states)
+    return _ledger_size_verdict(_transaction_result(details, states))
 
 
 _QUEUE_COUNT_QUERIES = {
@@ -8266,7 +8297,9 @@ def acknowledge_refused(
     """
     root_path, state_path, _home = _resolved_doctor_paths(root, state_root, None)
     path = _operational_database_path(state_path, "coordinator")
-    with _readonly_database(path, state_path) as database:
+    with _readonly_database(
+        path, state_path, max_bytes=MAX_COORDINATOR_DB_BYTES
+    ) as database:
         open_attempts = _open_refused_attempts(
             database,
             _columns(database, "transaction"),

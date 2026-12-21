@@ -6,6 +6,18 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- **The transaction ledger no longer outgrows its bound** (ADR 0014). Each compile
+  recorded one precondition per live page, about 105 KB, in a ledger that keeps every
+  row for good. On 2026-12-16 `run/markdown-transactions-v3.sqlite3` crossed the
+  256 MiB bound every runtime database was read under, and every Markdown writer was
+  refused: the nightly stopped and session captures were lost. A compile now records
+  one `knowledge_tree` precondition (count, digest and 4-byte path fingerprints,
+  about 4 KB) with the same check. The ledger is read under its own 4 GiB bound,
+  doctor degrades from 75% of it, and an oversized runtime file names itself and its
+  size instead of saying "must be a bounded regular file".
+
 ### Added
 
 - **The shared MCP server runs on macOS** (ADR 0013). `install.sh --shared-mcp`

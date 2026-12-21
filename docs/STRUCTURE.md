@@ -114,7 +114,7 @@ llm-wiki/                          ← vault root (= $LLM_WIKI_ROOT)
 ├── logs/                         RUNTIME — gitignored (lint/compile/hook logs)
 ├── run/                          RUNTIME — gitignored operational state
 │   ├── markdown-transactions.sqlite3 current DB; approved legacy tombstone target
-│   ├── markdown-transactions-v3.sqlite3 approved active transaction/owner DB
+│   ├── markdown-transactions-v3.sqlite3 approved active transaction/owner DB; a permanent ledger, bounded at 4 GiB (ADR 0014)
 │   ├── markdown-transactions-v2-retired.sqlite3 approved upgrade evidence
 │   ├── transactions/<id>/           before/after images, plans, proposed abort receipt
 │   ├── queue.sqlite3                 current DB; approved legacy tombstone target
@@ -252,6 +252,11 @@ LaunchAgent and Linux uses a per-user systemd timer; cron is explicit degraded
 fallback only. Blackboard tables reuse `markdown-transactions-v3.sqlite3`, capture
 reuses Queue v3 intents/terminal proof, and the active operational database count
 remains two. No daemon, MCP tool, runtime root, or automatic Git operation is added.
+The coordinator's transaction rows are a permanent ledger, because archived dailies
+validate against them: it is read under its own 4 GiB bound (every other runtime
+database keeps 256 MiB), a compile records one `knowledge_tree` precondition instead
+of one hash per live page, and doctor degrades from 75% of the bound. See
+`docs/adr/0014-the-transaction-ledger-is-permanent.md`.
 Blackboard adds only `blackboard_claim_epochs` and `blackboard_claims` to the exact
 coordinator-v3 schema. They provide bounded all-or-none resource claims, renewable
 logical leases, expiry/reclaim, and monotonic fencing; authoritative task, conflict,
