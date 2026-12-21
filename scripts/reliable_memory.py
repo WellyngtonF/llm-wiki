@@ -51,6 +51,17 @@ class ReliableMemoryDefaults:
 
 DEFAULTS = ReliableMemoryDefaults()
 
+# The bound a runtime SQLite database is read under.
+#
+# The transaction coordinator is the exception. Its rows are a permanent ledger:
+# an archived daily carries a copy of the compile transaction that consumed it,
+# and every later validation compares that copy with the live row. On
+# 2026-12-16 the coordinator crossed the common bound, every writer was refused
+# and the nightly stopped for five days. See
+# `docs/adr/0014-the-transaction-ledger-is-permanent.md`.
+MAX_OPERATIONAL_DB_BYTES = 256 * 1024 * 1024
+MAX_COORDINATOR_DB_BYTES = 4 * 1024 * 1024 * 1024
+
 
 def _require_positive_int(name: str, value: object) -> None:
     if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
@@ -660,9 +671,13 @@ def _require_bounded_regular_file(
         stat.S_ISLNK(metadata.st_mode)
         or _windows_reparse_point(path)
         or not stat.S_ISREG(metadata.st_mode)
-        or metadata.st_size > max_bytes
     ):
         raise PermissionError("runtime file must be a bounded regular file")
+    if metadata.st_size > max_bytes:
+        raise PermissionError(
+            f"runtime file {path.name} is {metadata.st_size} bytes, "
+            f"over its {max_bytes}-byte bound"
+        )
 
 
 def _require_owner_only_file(path: Path, metadata: os.stat_result) -> None:

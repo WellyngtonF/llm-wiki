@@ -18,6 +18,8 @@ import markdown_transaction
 import memory_queue
 from bounded_io import read_stable_bytes
 from install_control import validate_install_state
+from reliable_memory import MAX_COORDINATOR_DB_BYTES as _MAX_COORDINATOR_DB_BYTES
+from reliable_memory import MAX_OPERATIONAL_DB_BYTES as _MAX_OPERATIONAL_DB_BYTES
 from reliable_memory import (
     OperationalDatabaseContract,
     canonical_json_bytes,
@@ -43,7 +45,6 @@ _ADOPTION_SCHEMA = _SCHEMA_DIR / "reliability-v3-adoption-v1.json"
 _MAX_TOMBSTONE_BYTES = 4 * 1024
 _MAX_RECORD_BYTES = 64 * 1024
 _MAX_OPERATION_ARTIFACTS = 32
-_MAX_OPERATIONAL_DB_BYTES = 256 * 1024 * 1024
 _MAX_OPERATIONAL_ROWS = 10_000
 _MAX_RUNTIME_ENTRIES = 10_000
 _MAX_CAPTURE_INTENT_BYTES = 1024 * 1024
@@ -311,6 +312,13 @@ def _validate_immutable_artifact(
     return payload
 
 
+def active_database_max_bytes(database_name: str) -> int:
+    """The bound an adopted database is read under; the ledger has its own."""
+    if database_name == "coordinator":
+        return _MAX_COORDINATOR_DB_BYTES
+    return _MAX_OPERATIONAL_DB_BYTES
+
+
 def _validate_active_database_reference(
     record: dict[str, object],
     *,
@@ -318,19 +326,20 @@ def _validate_active_database_reference(
     path: Path,
     state_root: Path,
 ) -> None:
+    max_bytes = active_database_max_bytes(database_name)
     _validate_artifact_reference(
         record.get("active"),
         expected_path=path,
         state_root=state_root,
         mutable=True,
-        max_bytes=_MAX_OPERATIONAL_DB_BYTES,
+        max_bytes=max_bytes,
     )
     contract = _database_contract(database_name)
     with contextlib.closing(
         open_readonly_operational_db(
             path,
             state_root,
-            max_bytes=_MAX_OPERATIONAL_DB_BYTES,
+            max_bytes=max_bytes,
             owner_only=True,
             contract=contract,
         )
@@ -1119,7 +1128,7 @@ def _coordinator_database_blockers(
         open_readonly_operational_db(
             path,
             state_root,
-            max_bytes=_MAX_OPERATIONAL_DB_BYTES,
+            max_bytes=_MAX_COORDINATOR_DB_BYTES,
             owner_only=True,
             contract=_COORDINATOR_CONTRACT,
         )
@@ -1266,7 +1275,7 @@ def _blackboard_claim_blockers(
             open_readonly_operational_db(
                 path,
                 state_root,
-                max_bytes=_MAX_OPERATIONAL_DB_BYTES,
+                max_bytes=_MAX_COORDINATOR_DB_BYTES,
                 owner_only=True,
                 contract=_COORDINATOR_CONTRACT,
             )

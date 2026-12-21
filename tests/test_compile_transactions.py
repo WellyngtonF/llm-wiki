@@ -955,6 +955,35 @@ def test_a_tree_that_never_stops_moving_still_refuses_the_compile(vault, monkeyp
     assert "claim_tree_manifest" in json.loads(row["preconditions_json"])
 
 
+def test_a_compile_records_one_tree_digest_not_a_hash_per_page(vault, monkeypatch):
+    """The ledger keeps every compile for good (ADR 0014): 105 KB each was 180 MiB."""
+    root, state_root = vault
+    for number in range(40):
+        (root / f"knowledge/notes/page-{number:02d}.md").write_bytes(
+            b"---\ntype: concept\n---\n# Page %d\n" % number
+        )
+    daily = _daily(root)
+    import compile_memory
+
+    monkeypatch.setattr(compile_memory, "default_secondary_search", lambda *args: [])
+    inputs = compile_memory.snapshot_compile_inputs([daily])
+    coordinator = MarkdownCoordinator(root, state_root)
+
+    result = compile_memory.apply_compile_plan(
+        inputs, _semantic_plan(), action_key="6" * 64, trigger="manual",
+        coordinator=coordinator, completed_at="2026-07-14T12:00:00Z",
+    )
+
+    assert result.state == "committed"
+    with coordinator._connect() as database:
+        row = database.execute(
+            'SELECT preconditions_json FROM "transaction" ORDER BY rowid DESC LIMIT 1'
+        ).fetchone()
+    preconditions = json.loads(row["preconditions_json"])
+    assert not any(key.startswith("knowledge/notes/page-") for key in preconditions)
+    assert preconditions["knowledge_tree"]["pages"] == 40
+
+
 def test_a_supersession_target_changed_after_assessment_commits_nothing(
     vault, monkeypatch
 ):

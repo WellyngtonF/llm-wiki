@@ -40,6 +40,11 @@ from claim_tree_manifest import (
     validate_claim_tree_manifest,
     validate_guardrail_source_manifest,
 )
+from knowledge_tree import (
+    knowledge_tree_matches,
+    snapshot_knowledge_tree,
+    validate_knowledge_tree,
+)
 from model_dlp import DLPContentBlocked, DLPPolicyError, require_safe_publication
 from reliable_memory import (
     DEFAULTS,
@@ -2629,6 +2634,7 @@ _CAPTURE_OPEN_FLAGS = (
 _PRECONDITION_METHODS = {
     "claim_targets": "_check_claim_targets_precondition",
     "claim_tree_manifest": "_check_claim_tree_precondition",
+    "knowledge_tree": "_check_knowledge_tree_precondition",
     "guardrails_source_manifest": "_check_guardrails_precondition",
     "project_lease": "_check_lease_precondition",
     "intent_fence": "_check_capture_precondition",
@@ -8283,6 +8289,7 @@ class MarkdownCoordinator:
             return self._validated_claim_targets(expected)
         validate = {
             "claim_tree_manifest": validate_claim_tree_manifest,
+            "knowledge_tree": validate_knowledge_tree,
             "guardrails_source_manifest": validate_guardrail_source_manifest,
         }.get(path)
         if validate is not None:
@@ -8785,6 +8792,29 @@ class MarkdownCoordinator:
         ):
             raise TransactionFailure(
                 "persisted claim tree manifest precondition failed",
+                "precondition_failed",
+                "quarantined",
+            )
+
+    def _check_knowledge_tree_precondition(
+        self,
+        expected: object,
+        preconditions: Mapping[str, object],
+        operation_states: Mapping[str, tuple[str, str]],
+        database: sqlite3.Connection | None,
+    ) -> None:
+        assert isinstance(expected, Mapping)
+        try:
+            current = snapshot_knowledge_tree(self.vault)
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise TransactionFailure(
+                "persisted knowledge tree precondition failed",
+                "precondition_failed",
+                "quarantined",
+            ) from exc
+        if not knowledge_tree_matches(expected, current, operation_states):
+            raise TransactionFailure(
+                "persisted knowledge tree precondition failed",
                 "precondition_failed",
                 "quarantined",
             )
