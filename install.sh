@@ -17,6 +17,12 @@
 #   6. Detects installed agents and wires them up
 #   7. Prints next steps
 #
+# --shared-mcp (opt-in, macOS, ADR 0013): one MCP server for every agent instead
+# of one per session. Installs the io.github.ekgardt.llm-wiki.mcp-http
+# LaunchAgent, exports LLMWIKI_MCP_TOKEN from the shell profile, and registers
+# the HTTP entry where an agent has none. An existing per-session entry is left
+# alone and the replacement is printed.
+#
 # Safe to re-run. Idempotent. Never overwrites user config without backup.
 
 set -euo pipefail
@@ -35,6 +41,8 @@ PROTECT_PUSH=0
 AGENTS_STOPPED=0
 SCHEDULER_MODE=native
 EXPECT_SCHEDULER_VALUE=0
+SHARED_MCP=0
+SHARED_MCP_URL="http://127.0.0.1:47615/mcp"
 
 info()  { echo -e "${BLUE}[INFO]${NC} $1"; }
 ok()    { echo -e "${GREEN}[OK]${NC} $1"; }
@@ -56,6 +64,7 @@ for argument in "$@"; do
     --protect-push) PROTECT_PUSH=1 ;;
     --confirm-all-agents-stopped) AGENTS_STOPPED=1 ;;
     --scheduler) EXPECT_SCHEDULER_VALUE=1 ;;
+    --shared-mcp) SHARED_MCP=1 ;;
     --scheduler=*) SCHEDULER_MODE="${argument#--scheduler=}" ;;
     *) fail "Unknown installer argument: $argument" ;;
   esac
@@ -65,6 +74,9 @@ case "$SCHEDULER_MODE" in
   native|cron) ;;
   *) fail "--scheduler requires native or cron" ;;
 esac
+if [ "$SHARED_MCP" -eq 1 ] && [ "$(uname -s)" != "Darwin" ]; then
+  fail "--shared-mcp is macOS only here; Windows uses install.ps1 -SharedMcp"
+fi
 
 protect_push_urls() {
   local remote remotes status urls
@@ -121,6 +133,12 @@ configure_codex_mcp() {
         '[mcp_servers.llm-wiki]' \
         'command = "uv"' \
         "args = [\"run\", \"--locked\", \"--no-sync\", \"--directory\", $vault_json, \"python\", \"scripts/mcp_server.py\"]")"
+      if [ "$SHARED_MCP" -eq 1 ]; then
+        block="$(printf '%s\n' \
+          '[mcp_servers.llm-wiki]' \
+          "url = \"$SHARED_MCP_URL\"" \
+          'bearer_token_env_var = "LLMWIKI_MCP_TOKEN"')"
+      fi
       if [ -f "$config" ]; then
         cp -p "$config" "$config.bak"
         if [ -s "$config" ]; then
@@ -152,16 +170,22 @@ claude_mcp_state() {
     return 0
   fi
   python3 - "$config" "$vault_root" <<'PY' 2>/dev/null || echo unreadable
-import json, sys
+import json, re, sys
 entry = json.load(open(sys.argv[1], encoding="utf-8")).get("mcpServers", {}).get("llm-wiki")
-states = {True: "current", False: "elsewhere"}
-print("absent" if entry is None else states[sys.argv[2] in entry.get("args", [])])
+# The URL of the shared server on literal loopback, as mcp_endpoint.is_shared_url reads it.
+shared = re.fullmatch(r"http://(127\.0\.0\.1|\[::1\]):\d+/mcp", str((entry or {}).get("url", "")))
+if entry is None:
+    print("absent")
+elif shared:
+    print("shared")
+else:
+    print("current" if sys.argv[2] in entry.get("args", []) else "elsewhere")
 PY
 }
 
 claude_status_line() {
   case "$1" in
-    current) echo "Claude Code: active automatic" ;;
+    current|shared) echo "Claude Code: active automatic" ;;
     elsewhere) echo "Claude Code: hooks active; MCP entry points at another vault" ;;
     *) echo "Claude Code: hooks active; MCP server not registered" ;;
   esac
@@ -553,6 +577,18 @@ case "$SCHEDULER_BACKEND" in
 esac
 ok "Environment roots and $SCHEDULER_BACKEND maintenance are verified"
 
+# ─── 6a. One shared MCP server (opt-in, ADR 0013) ──────────────────
+
+if [ "$SHARED_MCP" -eq 1 ]; then
+  uv run --locked --no-sync --directory "$VAULT_ROOT" python \
+    "$VAULT_ROOT/scripts/install_mcp_http_agent.py" install --profile "$PROFILE" >/dev/null \
+    || fail "Shared MCP LaunchAgent could not be installed"
+  LLMWIKI_MCP_TOKEN="$(uv run --locked --no-sync --directory "$VAULT_ROOT" python \
+    "$VAULT_ROOT/scripts/mcp_http.py" --print-token)" || fail "Shared MCP token could not be read"
+  export LLMWIKI_MCP_TOKEN
+  ok "Shared MCP server registered -> $SHARED_MCP_URL (token exported from $PROFILE)"
+fi
+
 # ─── 7. Detect and wire up agents ──────────────────────────────────
 
 info "Detecting installed agents..."
@@ -561,9 +597,14 @@ AGENT_STATUSES=()
 VAULT_JSON=$(python3 -c 'import json, sys; print(json.dumps(sys.argv[1]))' "$VAULT_ROOT")
 
 # OpenCode configuration is merged structurally and verified after all precedence layers.
+OPENCODE_SHARED_ARGS=()
+if [ "$SHARED_MCP" -eq 1 ]; then
+  OPENCODE_SHARED_ARGS+=(--shared-mcp)
+fi
 OPENCODE_RESULT="$(uv run --locked --no-sync --directory "$VAULT_ROOT" python \
   "$VAULT_ROOT/scripts/installer_config.py" opencode \
-  --root "$VAULT_ROOT" --state-root "$STATE_ROOT" --cwd "$CALLER_CWD")"
+  --root "$VAULT_ROOT" --state-root "$STATE_ROOT" --cwd "$CALLER_CWD" \
+  ${OPENCODE_SHARED_ARGS[@]+"${OPENCODE_SHARED_ARGS[@]}"})"
 OPENCODE_STATUS="$(python3 -c 'import json, sys; print(json.loads(sys.argv[1])["status"])' "$OPENCODE_RESULT")"
 case "$OPENCODE_STATUS" in
   active)
@@ -594,6 +635,10 @@ if command -v codex &>/dev/null; then
   if configure_codex_mcp "$VAULT_ROOT" "$CODEX_CONFIG"; then
     CODEX_MCP_READY=1
     ok "Codex MCP config verified: $CODEX_CONFIG"
+    if [ "$SHARED_MCP" -eq 1 ] && ! grep -q 'bearer_token_env_var = "LLMWIKI_MCP_TOKEN"' "$CODEX_CONFIG"; then
+      warn "Codex still starts its own MCP server; to share one, replace [mcp_servers.llm-wiki] with:"
+      warn "  url = \"$SHARED_MCP_URL\" and bearer_token_env_var = \"LLMWIKI_MCP_TOKEN\""
+    fi
   else
     mcp_exit=$?
     if [ "$mcp_exit" -eq 2 ]; then
@@ -656,11 +701,32 @@ if [ "$CLAUDE_SETTINGS" -eq 1 ]; then
   # v4.0: MCP server config for Claude Code
   CLAUDE_MCP="$HOME/.claude.json"
   CLAUDE_MCP_STATE="$(claude_mcp_state "$CLAUDE_MCP" "$VAULT_ROOT")"
-  if [ "$CLAUDE_MCP_STATE" = "missing" ]; then
+  CLAUDE_SHARED_HEADER='Authorization: Bearer ${LLMWIKI_MCP_TOKEN}'
+  if [ "$CLAUDE_MCP_STATE" = "missing" ] && [ "$SHARED_MCP" -eq 1 ]; then
+    info "Adding shared MCP server config for Claude Code..."
+    uv run --locked --no-sync --directory "$VAULT_ROOT" python -c \
+      'import json, sys; sys.path.insert(0, "scripts"); from mcp_endpoint import client_entries; open(sys.argv[1], "w", encoding="utf-8").write(json.dumps({"mcpServers": {"llm-wiki": client_entries()["claude"]}}) + "\n")' \
+      "$CLAUDE_MCP"
+    CLAUDE_MCP_STATE="shared"
+    ok "Claude MCP config: ~/.claude.json"
+  elif [ "$CLAUDE_MCP_STATE" = "missing" ]; then
     info "Adding MCP server config for Claude Code..."
     printf '%s\n' '{"mcpServers":{"llm-wiki":{"command":"uv","args":["run","--locked","--no-sync","--directory",'"$VAULT_JSON"',"python","scripts/mcp_server.py"]}}}' > "$CLAUDE_MCP"
     CLAUDE_MCP_STATE="current"
     ok "Claude MCP config: ~/.claude.json"
+  elif [ "$CLAUDE_MCP_STATE" = "absent" ] && [ "$SHARED_MCP" -eq 1 ]; then
+    if command -v claude &>/dev/null && claude mcp add --scope user --transport http llm-wiki \
+        "$SHARED_MCP_URL" --header "$CLAUDE_SHARED_HEADER" >/dev/null 2>&1; then
+      CLAUDE_MCP_STATE="shared"
+      ok "Claude MCP server registered: llm-wiki (shared)"
+    else
+      warn "Existing ~/.claude.json found without llm-wiki; add it with:"
+      warn "  claude mcp add --scope user --transport http llm-wiki $SHARED_MCP_URL --header '$CLAUDE_SHARED_HEADER'"
+    fi
+  elif [ "$CLAUDE_MCP_STATE" = "current" ] && [ "$SHARED_MCP" -eq 1 ]; then
+    warn "Claude Code still starts its own MCP server; to share one, run:"
+    warn "  claude mcp remove --scope user llm-wiki"
+    warn "  claude mcp add --scope user --transport http llm-wiki $SHARED_MCP_URL --header '$CLAUDE_SHARED_HEADER'"
   elif [ "$CLAUDE_MCP_STATE" = "absent" ]; then
     # `~/.claude.json` is Claude Code's live state file and it writes to it
     # while running, so this must not read-modify-write it. Its own CLI adds
@@ -825,6 +891,9 @@ else
   printf '  - %s\n' "${AGENT_STATUSES[@]}"
 fi
 echo "Maintenance:    $SCHEDULER_BACKEND (nightly 21:00 + weekly Sun 20:00)"
+if [ "$SHARED_MCP" -eq 1 ]; then
+  echo "Shared MCP:     LaunchAgent at login -> $SHARED_MCP_URL (restart the agent apps to read LLMWIKI_MCP_TOKEN)"
+fi
 echo "Code updates:   $(code_update_note "$VAULT_ROOT")"
 echo ""
 echo "Next steps:"

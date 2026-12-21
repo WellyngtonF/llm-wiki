@@ -29,6 +29,8 @@ TOKEN_ENV = "LLMWIKI_MCP_TOKEN"
 CLAUDE_AUTHORIZATION = f"Bearer ${{{TOKEN_ENV}}}"
 OPENCODE_AUTHORIZATION = f"Bearer {{env:{TOKEN_ENV}}}"
 TASK_NAME = "LLMWiki-McpHttp"
+# The macOS LaunchAgent that plays the logon task's part (ADR 0013).
+LAUNCHD_LABEL = "io.github.ekgardt.llm-wiki.mcp-http"
 # A stopping server finishes the calls it has, then settles inference for up to
 # `mcp_server.SHUTDOWN_INFERENCE_SECONDS` (30 s). The port closes before that.
 STOP_WAIT_SECONDS = 60.0
@@ -231,6 +233,63 @@ def _run_scheduled_task() -> bool:
     return completed.returncode == 0
 
 
+def launchd_domain() -> str:
+    return f"gui/{os.getuid()}"
+
+
+def _launchd_print() -> str | None:
+    """`launchctl print` of the LaunchAgent, or None when it is not loaded."""
+    if sys.platform != "darwin":
+        return None
+    try:
+        completed = subprocess.run(
+            ["launchctl", "print", f"{launchd_domain()}/{LAUNCHD_LABEL}"],
+            capture_output=True,
+            text=True,
+            timeout=REQUEST_SECONDS,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return completed.stdout if completed.returncode == 0 else None
+
+
+def launchd_job_loaded() -> bool:
+    return _launchd_print() is not None
+
+
+def launchd_job_running() -> bool:
+    printed = _launchd_print()
+    return printed is not None and any(
+        line.strip() == "state = running" for line in printed.splitlines()
+    )
+
+
+def _kickstart_launchd_job(seconds: float = STOP_WAIT_SECONDS) -> bool:
+    """Start the LaunchAgent, so the new server runs where the old one did.
+
+    The server stops listening before its process exits, and `kickstart`
+    without `-k` does nothing to a job that still runs, so it waits first.
+    """
+    if not launchd_job_loaded():
+        return False
+    deadline = time.monotonic() + seconds
+    while launchd_job_running():
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.5)
+    try:
+        completed = subprocess.run(
+            ["launchctl", "kickstart", f"{launchd_domain()}/{LAUNCHD_LABEL}"],
+            capture_output=True,
+            timeout=REQUEST_SECONDS,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return completed.returncode == 0
+
+
 def _detached_flags() -> int:
     flags = 0
     for name in ("DETACHED_PROCESS", "CREATE_NEW_PROCESS_GROUP", "CREATE_NO_WINDOW"):
@@ -268,6 +327,8 @@ def server_log_path() -> Path:
 def start_server(host: str = DEFAULT_HOST, port: int = DEFAULT_PORT) -> str:
     if _run_scheduled_task():
         return "task"
+    if _kickstart_launchd_job():
+        return "launchd"
     _spawn_detached(host, port, server_log_path())
     return "detached"
 

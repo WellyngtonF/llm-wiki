@@ -47,6 +47,7 @@ llm-wiki/                          ← vault root (= $LLM_WIKI_ROOT)
 │   ├── mcp_stdio.py                 stdio transport on private fds; the loop starts no thread
 │   ├── mcp_http.py                  one shared MCP server over loopback HTTP (ADR 0008)
 │   ├── mcp_endpoint.py              where the shared server listens; stop and restart it
+│   ├── install_mcp_http_agent.py    macOS LaunchAgent for the shared server (ADR 0013)
 │   ├── integration_adapter.py       v4.x: thin native lifecycle adapter
 │   ├── event_envelope.py            v4.x: shared lifecycle event contract
 │   ├── mcp_contract.py              v4.x: uniform MCP response envelope/resources
@@ -828,7 +829,9 @@ graph-dependent code tools use bounded live extraction and label it incomplete.
   named, never imported (2026-09-23). The approved audit-closure target adds `run/install/` for
   manifest-owned install, rollback, scheduler, and external-preimage state.
   `run/mcp-http/token` is the shared MCP server's bearer token (ADR 0008); the
-  server writes its output to `logs/mcp-http.log` when it has no console.
+  server writes its output to `logs/mcp-http.log` when it has no console. On macOS
+  the opt-in LaunchAgent `io.github.ekgardt.llm-wiki.mcp-http` runs it at login, and
+  a marked shell-profile block exports the token by reading that file (ADR 0013).
 - `cache/cognee/` — retired disposable legacy cache. It has no supported reader and
   is never removed automatically.
 

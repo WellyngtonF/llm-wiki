@@ -10,6 +10,20 @@ On Windows, `install.ps1 -SharedMcp` does steps 1 and 2. It also does step 3 for
 agent that has no `llm-wiki` entry yet, and for OpenCode. For an existing Claude
 Code or Codex entry it prints the replacement.
 
+On macOS, `install.sh --shared-mcp` does the same (ADR 0013). By hand, steps 1 and
+2 are one command:
+
+```bash
+uv run --locked --no-sync --directory "$LLM_WIKI_ROOT" python \
+  scripts/install_mcp_http_agent.py install --profile ~/.zshrc
+```
+
+It installs and starts the `io.github.ekgardt.llm-wiki.mcp-http` LaunchAgent, which
+runs the server at login and again after a crash, and adds a marked block to the
+profile that exports `LLMWIKI_MCP_TOKEN` by reading `run/mcp-http/token`. Check it
+with `status`, remove it with `uninstall --profile ~/.zshrc`. Then do step 3, and
+restart the agent apps so they read the new variable.
+
 ## 1. Start the server at logon (Windows)
 
 ```powershell
