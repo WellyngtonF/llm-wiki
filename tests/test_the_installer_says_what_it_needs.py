@@ -107,6 +107,8 @@ def _claude_config(tmp_path: Path, servers: dict[str, object] | None) -> Path:
         ({}, "absent"),
         ({"llm-wiki": {"args": ["run", "--directory", "/vault", "python"]}}, "current"),
         ({"llm-wiki": {"args": ["run", "--directory", "/old-vault", "python"]}}, "elsewhere"),
+        ({"llm-wiki": {"type": "http", "url": "http://127.0.0.1:47615/mcp"}}, "shared"),
+        ({"llm-wiki": {"type": "http", "url": "http://example.com:47615/mcp"}}, "elsewhere"),
     ],
 )
 def test_the_claude_entry_is_read_not_assumed(tmp_path, servers, expected) -> None:

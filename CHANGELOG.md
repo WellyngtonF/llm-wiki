@@ -8,6 +8,15 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- **The shared MCP server runs on macOS** (ADR 0013). `install.sh --shared-mcp`
+  installs the `io.github.ekgardt.llm-wiki.mcp-http` LaunchAgent
+  (`scripts/install_mcp_http_agent.py`), which starts `scripts/mcp_http.py` at
+  login and again after a crash, exports `LLMWIKI_MCP_TOKEN` from a marked
+  shell-profile block that reads `run/mcp-http/token`, and registers the HTTP entry
+  for an agent that has none. The nightly restart starts the new server with
+  `launchctl kickstart`. Until now every macOS session ran its own stdio server and
+  loaded the models again (about 1 GB resident each).
+
 - **The nightly replays a refused append** (ADR 0011). A daily-log breadcrumb
   refused by a writer race is written back by Step 0c, which runs
   `repair_refused_appends.py --apply` before the compile, so doctor no longer
