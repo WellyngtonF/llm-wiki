@@ -28,6 +28,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -39,6 +40,8 @@ PROFILE_START = "# >>> LLM-Wiki shared MCP >>>"
 PROFILE_END = "# <<< LLM-Wiki shared MCP <<<"
 # The PATH launchd gives a job whose EnvironmentVariables set none (launchd.plist(5)).
 LAUNCHD_DEFAULT_PATH = "/usr/bin:/bin:/usr/sbin:/sbin"
+# What `launchctl bootstrap` answers while the job it replaces is still ending.
+_LAUNCHD_IO_ERROR = 5
 
 
 def plist_path(home: Path) -> Path:
@@ -135,6 +138,16 @@ def _launchctl(*arguments: str) -> subprocess.CompletedProcess:
     )
 
 
+def _bootstrap(domain: str, target: Path) -> subprocess.CompletedProcess:
+    """Load the job, waiting out a `bootout` that returned before the job was gone."""
+    deadline = time.monotonic() + mcp_endpoint.STOP_WAIT_SECONDS
+    while True:
+        loaded = _launchctl("bootstrap", domain, str(target))
+        if loaded.returncode != _LAUNCHD_IO_ERROR or time.monotonic() >= deadline:
+            return loaded
+        time.sleep(0.5)
+
+
 def _require_macos() -> None:
     if sys.platform != "darwin":
         raise SystemExit("the shared MCP LaunchAgent is macOS only; Windows uses install-mcp-http-task.ps1")
@@ -172,7 +185,7 @@ def install(profile: Path, port: int) -> dict:
     domain = mcp_endpoint.launchd_domain()
     if mcp_endpoint.launchd_job_loaded():
         _launchctl("bootout", f"{domain}/{LAUNCHD_LABEL}")
-    loaded = _launchctl("bootstrap", domain, str(target))
+    loaded = _bootstrap(domain, target)
     if loaded.returncode != 0:
         raise SystemExit(f"launchctl bootstrap failed: {loaded.stderr.strip()}")
     write_profile(Path(profile).expanduser(), profile_block(token_path))

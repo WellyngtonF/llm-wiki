@@ -99,6 +99,20 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- **Hooks that write at the same moment no longer lose each other's record.** An append
+  took the write gate once to read the daily log and again to write it. Another hook could
+  write in between, and the append started over until its 3 s ran out. It now holds one gate
+  from the read to the write. In a lab run with six slow hooks at once, 13 of 143 records
+  were dropped before and 0 of 265 after. An append whose file an editor saves during the
+  read now tries again too, instead of failing.
+
+- **One line added to the daily log takes about half the time.** Its undo image compresses
+  only the new bytes, not the whole file again.
+
+- **Reinstalling the shared MCP server on macOS no longer leaves it off.** The installer
+  loaded the LaunchAgent before the old server had ended, and launchd answered
+  `Bootstrap failed: 5`. It now waits for the old one.
+
 - **A hook killed while it wrote no longer stops the others for 30 seconds** (ADR 0023).
   The lock of a dead writer was free only when its lease ran out, and no other hook lives
   that long. On macOS and Windows the next writer now takes it at once and finishes the

@@ -1400,7 +1400,9 @@ def test_append_retries_a_cas_conflict_without_overwriting_winner(tmp_path, monk
         nonlocal injected
         if not injected:
             injected = True
-            markdown_transaction.append_knowledge("daily:winner", path, b"winner\n")
+            # An editor: it takes no gate, so the append's own gate cannot stop it.
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"winner\n")
         return original_prepare(self, changes, **kwargs)
 
     monkeypatch.setattr(markdown_transaction.MarkdownCoordinator, "prepare", racing_prepare)
