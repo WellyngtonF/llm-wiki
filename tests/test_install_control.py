@@ -759,6 +759,8 @@ def test_launchd_definitions_use_exact_arguments_and_login_scoped_calendars(
     }
     assert nightly["StartCalendarInterval"] == {"Hour": 21, "Minute": 0}
     weekly = plistlib.loads(definitions["io.github.ekgardt.llm-wiki.weekly.plist"])
+    # "Background" would cap the disk and the cores of the whole pass.
+    assert [(job["ProcessType"], job["Nice"]) for job in (nightly, weekly)] == [("Standard", 10)] * 2
     assert weekly["StartCalendarInterval"] == {
         "Hour": 20,
         "Minute": 0,

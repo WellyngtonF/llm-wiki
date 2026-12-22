@@ -1,4 +1,4 @@
-"""The shared server's models through MLX: same answers, no PyTorch (ADR 0018)."""
+"""The product's models through MLX: same answers, no PyTorch (ADR 0018)."""
 from __future__ import annotations
 
 import json
@@ -18,6 +18,7 @@ if str(SCRIPTS) not in sys.path:
 
 import embedding_model  # noqa: E402
 import inference_threads  # noqa: E402
+import memory_state  # noqa: E402
 import mlx_models  # noqa: E402
 import reranker  # noqa: E402
 import search_memory  # noqa: E402
@@ -50,7 +51,7 @@ def shared_server(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(mlx_models, "_chosen", False)
     monkeypatch.setattr(mlx_models, "available", lambda: True)
     monkeypatch.setattr(mlx_models, "holds", lambda *_identity: True)
-    monkeypatch.setattr(mlx_models, "QuestionEncoder", Encoder)
+    monkeypatch.setattr(mlx_models, "TextEncoder", Encoder)
     monkeypatch.setattr(mlx_models, "CrossEncoder", CrossEncoder)
     monkeypatch.setattr(mlx_models, "give_memory_back", released)
     monkeypatch.setattr(search_memory, "_encoder_on_cpu", False)
@@ -88,14 +89,17 @@ def test_the_shared_server_answers_without_pytorch(shared_server, monkeypatch) -
     assert rows[0]["reranker_depth"] == mlx_models.DEPTH == 20
 
 
-def test_a_process_that_is_not_the_shared_server_keeps_its_loaders(
+def test_another_process_keeps_its_reranker_and_encodes_passages_here(
     shared_server, monkeypatch
 ) -> None:
     monkeypatch.setattr(mlx_models, "_chosen", False)
     monkeypatch.setattr(reranker, "_have_reranker_deps", lambda: False)
+    _no_pytorch(monkeypatch)
 
     assert reranker._get_reranker_bundle() is None
-    assert shared_server.loaded == []
+    assert search_memory._can_load_embedder() is True
+    assert search_memory._lazy_passage_encoder()(["a page"]) == [[1.0]]
+    assert shared_server.loaded == [embedding_model.EMBEDDING_MODEL]
 
 
 @pytest.mark.parametrize(
@@ -213,7 +217,7 @@ def _written_model(folder: Path, model_type: str, prefix: str, drop: str | None 
 
     config = {
         "model_type": model_type, "hidden_act": "gelu", "layer_norm_eps": 1e-5,
-        "num_attention_heads": 2, "num_hidden_layers": 2,
+        "num_attention_heads": 2, "num_hidden_layers": 2, "hidden_size": 64,
     }
     width, wide = 64, 128
     shapes = {
@@ -268,6 +272,7 @@ class _ToyTokenizer:
 def toy(tmp_path, monkeypatch):
     monkeypatch.setattr(mlx_models, "Tokenizer", _ToyTokenizer)
     monkeypatch.setattr(mlx_models, "_required_file", lambda _m, _r, name: tmp_path / name)
+    monkeypatch.setattr(memory_state, "STATE_ROOT", tmp_path / "state")
     return tmp_path
 
 
@@ -304,12 +309,17 @@ def test_the_models_answer_the_same_from_any_thread(toy) -> None:
 
 
 @needs_mlx
-def test_a_question_vector_has_length_one(toy) -> None:
-
+def test_a_text_has_one_unit_vector_whatever_it_is_encoded_with(toy) -> None:
     _written_model(toy, "bert", "")
-    vectors = mlx_models.QuestionEncoder("m", "r").encode(["one", "another question"])
-    assert vectors.shape == (2, 64)
-    assert numpy.linalg.norm(vectors, axis=1) == pytest.approx([1.0, 1.0], abs=1e-5)
+    encoder = mlx_models.TextEncoder("m", "r")
+    texts = ["a long text " * 9, "one", "another question", "", "a line\n" * 5, "two"]
+
+    together = encoder.encode(texts)
+
+    assert numpy.linalg.norm(together, axis=1) == pytest.approx([1.0] * 6, abs=1e-5)
+    alone = numpy.vstack([encoder.encode([text]) for text in texts])
+    assert numpy.abs(together - alone).max() < 5e-3
+    assert encoder.encode([]).shape == (0, 64)
 
 
 @needs_mlx
@@ -320,6 +330,54 @@ def test_a_weights_file_missing_a_layer_is_refused(toy) -> None:
         mlx_models.CrossEncoder("m", "r")
 
 
+def _kept(toy: Path) -> list[Path]:
+    return sorted((toy / "state/cache/models/mlx").iterdir())
+
+
+@needs_mlx
+def test_the_second_load_reads_the_quantized_weights_kept_by_the_first(toy, monkeypatch) -> None:
+    _written_model(toy, "xlm-roberta", "roberta.")
+    pairs = [("what", "a short one"), ("what", "a longer passage")]
+    expected = mlx_models.CrossEncoder("m", "r").logits(pairs)
+    kept = _kept(toy)
+
+    def not_again(*_arguments):
+        raise AssertionError("read from the original weights")
+
+    monkeypatch.setattr(mlx_models._Weights, "half", not_again)
+    assert mlx_models.CrossEncoder("m", "r").logits(pairs) == expected
+    assert _kept(toy) == kept and len(kept) == 1
+
+
+@needs_mlx
+def test_another_revision_replaces_the_kept_file(toy) -> None:
+    _written_model(toy, "xlm-roberta", "roberta.")
+    mlx_models.CrossEncoder("m", "r")
+    mlx_models.CrossEncoder("m", "s")
+    assert [path.name for path in _kept(toy)] == ["m-s-int8g64.safetensors"]
+
+
+@needs_mlx
+def test_a_broken_kept_file_is_made_again(toy) -> None:
+    _written_model(toy, "xlm-roberta", "roberta.")
+    pairs = [("a", "b c d")]
+    expected = mlx_models.CrossEncoder("m", "r").logits(pairs)
+    (kept,) = _kept(toy)
+    whole = kept.read_bytes()
+    kept.write_bytes(whole[: len(whole) // 2])
+
+    assert mlx_models.CrossEncoder("m", "r").logits(pairs) == expected
+    assert kept.read_bytes() == whole
+
+
+@needs_mlx
+def test_a_cache_that_cannot_be_written_costs_only_time(toy, capsys) -> None:
+    _written_model(toy, "xlm-roberta", "roberta.")
+    (toy / "state").write_text("not a directory")
+    assert mlx_models.CrossEncoder("m", "r").logits([("a", "b")])
+    assert "not kept" in capsys.readouterr().err
+
+
 @needs_mlx
 def test_the_real_encoder_agrees_with_pytorch() -> None:
     """In a process each: the two libraries never share one here either."""
@@ -328,7 +386,7 @@ def test_the_real_encoder_agrees_with_pytorch() -> None:
         pytest.skip("the pinned encoder is not in the local cache")
     pytest.importorskip("sentence_transformers")
     texts = ["query: como o índice é refeito?", "query: 日本語 and a trailing space ", "query: x"]
-    small = mlx_models.QuestionEncoder(*identity).encode(texts)
+    small = mlx_models.TextEncoder(*identity).encode(texts)
     program = (
         "import json, sys; from sentence_transformers import SentenceTransformer as S;"
         "m = S(sys.argv[1], revision=sys.argv[2], local_files_only=True, device='cpu');"
@@ -340,7 +398,7 @@ def test_the_real_encoder_agrees_with_pytorch() -> None:
     )
     expected = json.loads(answered.stdout.splitlines()[-1])
     for one, other in zip(small, expected):
-        assert sum(float(a) * b for a, b in zip(one, other)) > 0.999
+        assert one == pytest.approx(numpy.array(other) / numpy.linalg.norm(other), abs=5e-4)
 
 
 @needs_mlx

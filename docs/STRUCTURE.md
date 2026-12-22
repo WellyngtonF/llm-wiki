@@ -40,7 +40,8 @@ llm-wiki/                          ← vault root (= $LLM_WIKI_ROOT)
 │   ├── schemas/                      transaction/queue/compile/archive/claim schemas
 │   ├── reranker.py                  cross-encoder reranker: bge-reranker-v2-m3, int8, on by default (2026-09-10)
 │   ├── reranker_metal.py            the same model on Apple's GPU, in less memory (ADR 0017)
-│   ├── mlx_models.py                the shared server's two models on a Mac, without PyTorch (ADR 0018)
+│   ├── mlx_models.py                the two models on a Mac, without PyTorch (ADR 0018)
+│   ├── capture_intent_file.py       a capture intent's bytes on disk: gzip (ADR 0019)
 │   ├── model_cache.py               finds a pinned model file in the local cache, without its library
 │   ├── idle_release.py              releases a large thing after a quiet period (ADR 0017)
 │   ├── install_models.py            fetch and verify the two pinned models (the one network step for weights)
@@ -104,7 +105,7 @@ llm-wiki/                          ← vault root (= $LLM_WIKI_ROOT)
 │   │       ├── vectors.npy             optional
 │   │       └── vectors.json            optional
 │   ├── fact-keys/keys.sqlite3       nightly fact keys and ledger records, copied into the next build
-│   ├── models/                      v4.0: ML model cache (reranker, embeddings)
+│   ├── models/mlx/                  the quantized reranker, one file; made again when missing (ADR 0018)
 │   ├── compile/                     validated content-addressed compile plans
 │   ├── claims.sqlite3               derived claim candidate index
 │   ├── code-tools/                  managed code-tool artifacts
@@ -127,7 +128,7 @@ llm-wiki/                          ← vault root (= $LLM_WIKI_ROOT)
 │   ├── queue-results/                fenced results + approved decisions/dispositions
 │   ├── queue-quarantine/             malformed legacy/current queue evidence
 │   │   └── capture-<sha256>/         proposed resumable raw + intent + manifest
-│   ├── capture-intents/              approved target: unprocessed capture intents
+│   ├── capture-intents/              unprocessed capture intents, gzip JSON (ADR 0019)
 │   │   ├── pending/<00-ff>/<id>.json file-first/index reconciliation boundary
 │   │   └── ready/<00-ff>/<id>.json   indexed intents awaiting terminal outcome
 │   ├── reliability-v3-migration.json approved resumable cutover manifest
@@ -316,7 +317,7 @@ environment variables.
 Remote installer bootstrap adds mandatory full-OID input `LLM_WIKI_COMMIT`; the verified
 commit becomes local `main` tracking `origin/main`, so the nightly fast-forward applies. The only
 new runtime directory is `run/capture-intents/`. New create-only
-`capture-intent/v1` records remain there until an immutable terminal record under
+`capture-intent/v1` records, compressed since ADR 0019, remain there until an immutable terminal record under
 existing `run/queue-results/` proves committed Markdown, validated no-durable-content,
 or explicit operator discard. Queue enqueue alone never permits intent deletion.
 Provider-derived `capture-decision/v1` records are published in `queue-results/`
@@ -736,7 +737,7 @@ or nonzero active state remains fail-closed.
   `rust-analyzer/1.98.1`); `scripts/install_pyright.py` and
   `scripts/install_language_server.py` are the only supported download/publish paths
   and `scripts/lsp_paths.py` derives them without directory creation.
-  v4.0: `models/` (ML model cache),
+  v4.0: `models/mlx/` (the quantized reranker of the shared server on a Mac, ADR 0018),
   `cache/compile/` (validated compile-plan action cache), and `cache/claims.sqlite3`
   (derived claim index).
 - `cache/code-hints/<checkout-hash>.sqlite3` — issue #24 C1: the classes,

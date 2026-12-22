@@ -26,13 +26,14 @@ from __future__ import annotations
 import contextlib
 import gc
 import hashlib
+import heapq
 import json
 import math
 import re
 import sqlite3
 import threading
 import time
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import closing
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -1610,6 +1611,31 @@ def _collection_table(collection: str) -> str:
     return collection.removesuffix("s")
 
 
+# A rebuild after one edit reuses about a thousand records of the parent's two
+# hundred thousand. Up to this many are looked up; more are read by a full scan.
+MAX_RECORDS_LOADED_BY_KEY = 8_192
+_KEYS_PER_LOOKUP = 500
+
+
+def _load_records_by_key(
+    database: sqlite3.Connection,
+    collection: str,
+    keys: Sequence[str],
+    loaded: dict[str, dict[str, object]],
+    deadline: float | None,
+    cancelled: Callable[[], bool] | None,
+) -> None:
+    """The records of those keys, in the order a full scan would give them."""
+    key, table = _RECORD_KEYS[collection], _collection_table(collection)
+    for start in range(0, len(keys), _KEYS_PER_LOOKUP):
+        _check_stop(deadline, cancelled)
+        batch = keys[start : start + _KEYS_PER_LOOKUP]
+        marks = ",".join("?" * len(batch))
+        query = f"SELECT * FROM {table} WHERE {key} IN ({marks}) ORDER BY {key}"
+        for row in database.execute(query, batch):
+            loaded[str(row[key])] = _row_record(collection, row)
+
+
 def _load_collection_records(
     database: sqlite3.Connection,
     collection: str,
@@ -1620,6 +1646,9 @@ def _load_collection_records(
 ) -> None:
     key = _RECORD_KEYS[collection]
     table = _collection_table(collection)
+    if len(wanted) <= MAX_RECORDS_LOADED_BY_KEY:
+        _load_records_by_key(database, collection, sorted(wanted), loaded, deadline, cancelled)
+        return
     for row in database.execute(f"SELECT * FROM {table} ORDER BY {key}"):
         _check_stop(deadline, cancelled)
         record_id = str(row[key])
@@ -2474,19 +2503,17 @@ def _record_dependency_rows(
     `source_dependencies`, and their `status` is whether any owner was rebuilt,
     both of which stay derivable from `sources` and the membership sidecar.
     """
-    ordered = sorted(ownership.items())
+    inlined = heapq.nsmallest(MAX_INLINE_RECORD_DEPENDENCY_ROWS, ownership)
     rows = [
         {
             "collection": collection,
             "record_id": record_id,
-            "source_ids": _record_source_ids(owners, entry_by_id),
-            "status": _record_status(owners, rebuild),
+            "source_ids": _record_source_ids(ownership[collection, record_id], entry_by_id),
+            "status": _record_status(ownership[collection, record_id], rebuild),
         }
-        for (collection, record_id), owners in ordered[
-            :MAX_INLINE_RECORD_DEPENDENCY_ROWS
-        ]
+        for collection, record_id in inlined
     ]
-    return rows, len(ordered)
+    return rows, len(ownership)
 
 
 def _stored_incremental_manifest(

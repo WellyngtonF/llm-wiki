@@ -223,8 +223,14 @@ def _note_embedder_unavailable(kind: str, detail: str) -> None:
     )
 
 
-def _have_sentence_transformers() -> bool:
-    """Check if sentence-transformers is importable."""
+def _can_load_embedder() -> bool:
+    """Whether a library that runs the embedding model is installed.
+
+    MLX is asked first: importing sentence-transformers takes seconds and brings
+    PyTorch with it.
+    """
+    if mlx_models.usable(EMBEDDING_MODEL, EMBEDDING_MODEL_REVISION):
+        return True
     try:
         import sentence_transformers  # noqa: F401
         return True
@@ -236,15 +242,17 @@ def _have_sentence_transformers() -> bool:
 # On Apple silicon the encoder loads on Metal, whose driver keeps about 1.1 GB
 # beside the 0.5 GB the process needs, and nothing gives it back. A server only
 # encodes questions, so it trades that memory for tens of milliseconds on a long
-# one. Bulk passage encoding keeps the GPU. ADR 0016.
+# one. Other processes keep the GPU. ADR 0016. MLX, where it is installed,
+# replaces this in every process.
 _encoder_on_cpu = False
 
 
 def keep_models_small() -> None:
     """Called by a resident server before its models load.
 
-    On an Apple-silicon Mac with MLX installed, both models load through it and
-    PyTorch is never imported (ADR 0018).
+    On an Apple-silicon Mac with MLX installed the encoder already loads through
+    it. This process holds the reranker there too, so PyTorch is never imported
+    (ADR 0018).
     """
     global _encoder_on_cpu
     _encoder_on_cpu = True
@@ -259,7 +267,7 @@ def _encoder_device() -> dict[str, str]:
 
 def _loaded_embedder():
     small = mlx_models.loaded(
-        mlx_models.QuestionEncoder, EMBEDDING_MODEL, EMBEDDING_MODEL_REVISION
+        mlx_models.TextEncoder, EMBEDDING_MODEL, EMBEDDING_MODEL_REVISION
     )
     if small is not None:
         return small
@@ -1164,7 +1172,7 @@ def build_generation_vectors_if_available(
     lexical search alone.
     """
     _check_generation_stop(deadline, cancelled)
-    if not snapshot.chunks or not _have_sentence_transformers():
+    if not snapshot.chunks or not _can_load_embedder():
         return None
     try:
         artifacts, reused = _built_generation_vectors(

@@ -54,6 +54,22 @@ Versioning follows [Semantic Versioning](https://semver.org/).
     repeated question takes 50 ms instead of 310 ms, because it remembers the scores of
     pairs it has read. `get_context` takes 0.1 s instead of 0.4 s.
 
+- **A Mac encodes every text through MLX, and keeps the quantized reranker** (ADR 0018).
+  Rebuilding the whole index of 2,767 passages takes 15 s and 0.6 GB instead of 37 s and
+  3.3 GB, and old and new vectors live together. The reranker loads in 0.2 s instead of
+  1.1 s from one 325 MB file in `cache/models/mlx/`.
+- **Capture intents are stored compressed** (ADR 0019): 28% of the space. Older files
+  still read. An older release cannot read the new ones.
+- **The nightly and weekly LaunchAgents run at standard priority with `Nice` 10** (ADR
+  0020) instead of `Background`, which made the same pass take 8 to 11 times longer.
+  Run the installer again to apply it.
+- **A code index refresh after one edit reads only the records it reuses**: 0.09 s
+  instead of 0.9 s for that step.
+- **A hook keeps its idle database connections until it ends** and compresses the
+  previous image of a page once, not once per append: a tool-use hook that records takes
+  0.12 s of CPU instead of 0.14 s. `doctor` resolves a listed folder once: 1.7 s instead
+  of 1.8 s.
+
 - **The reranker runs on Apple-silicon Macs** (ADR 0017). Its int8 precision has no
   engine on macOS, so it never loaded there. It now runs in half precision on the GPU
   and reads 20 candidates. For 86 Portuguese questions over English notes, the right
@@ -77,6 +93,10 @@ Versioning follows [Semantic Versioning](https://semver.org/).
   (ADR 0014), so the hooks read the whole ledger less often.
 
 ### Fixed
+
+- **A second route for one path makes its clients ambiguous on the next refresh too.** A
+  file whose HTTP call had resolved to the only route was not read again, so a refreshed
+  code index and a fresh one disagreed. The next pass rebuilds each code index once.
 
 - **The MLX models read a text as the tokens they were trained on** (ADR 0018). A
   passage ending in a space or a newline got one token too many, so its score drifted.

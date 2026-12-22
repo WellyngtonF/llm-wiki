@@ -2259,6 +2259,19 @@ _LZMA_MAGIC = b"\xfd7zXZ\x00"
 IMAGE_COMPRESSION_PRESET = 1
 
 
+def _is_image_of(raw: bytes, content: bytes) -> bool:
+    import lzma
+
+    try:
+        return raw.startswith(_LZMA_MAGIC) and _INFLATED.content_of(raw) == content
+    except (lzma.LZMAError, EOFError):
+        return False
+
+
+# How many of the newest operations are searched for the last write of one path.
+_RECENT_OPERATIONS = 200
+
+
 def _compressed_image(content: bytes) -> bytes:
     import lzma
 
@@ -5783,7 +5796,12 @@ class MarkdownCoordinator:
         _require_capture_matches_kind(change, before)
         before_hash = _content_hash(before)
         _require_change_precondition(change, before_hash, persisted_preconditions)
-        before_description = self._stage_state(roots.before, position, before)
+        before_description = self._stage_state(
+            roots.before,
+            position,
+            before,
+            self._last_written_image(change.path, before, before_hash),
+        )
         after_description = self._stage_state(roots.after, position, change.content)
         return _StagedOperation(
             MarkdownOperation(
@@ -8443,11 +8461,44 @@ class MarkdownCoordinator:
         }
         return sha256_bytes(canonical_json_bytes(request))
 
-    def _stage_state(self, root: Path, position: int, content: bytes | None) -> object:
+    def _last_written_image(
+        self, path: str, content: bytes | None, content_hash: str
+    ) -> bytes | None:
+        """The compressed image the last transaction on `path` stored of these bytes.
+
+        An append finds the target as the previous append left it, so the image this
+        one needs is already on disk. It is used only when it inflates to `content`.
+        """
+        if content is None:
+            return None
+        with self._connect() as database:
+            row = database.execute(
+                """SELECT transaction_id, position, after_hash FROM "operation"
+                   WHERE rowid > (SELECT MAX(rowid) FROM "operation") - ? AND path = ?
+                   ORDER BY rowid DESC LIMIT 1""",
+                (_RECENT_OPERATIONS, path),
+            ).fetchone()
+        if row is None or row["after_hash"] != content_hash:
+            return None
+        image = (
+            self.transaction_root
+            / row["transaction_id"]
+            / "after"
+            / f"{row['position']:06d}.bin"
+        )
+        try:
+            raw = image.read_bytes()
+        except OSError:
+            return None
+        return raw if _is_image_of(raw, content) else None
+
+    def _stage_state(
+        self, root: Path, position: int, content: bytes | None, image: bytes | None = None
+    ) -> object:
         if content is None:
             return ABSENT
         name = f"{position:06d}.bin"
-        self._write_new_file(root / name, _compressed_image(content))
+        self._write_new_file(root / name, image or _compressed_image(content))
         return {"sha256": sha256_bytes(content), "artifact": f"{root.name}/{name}"}
 
     def _verify_plan_artifacts(self, plan: Mapping[str, object], artifact_root: Path) -> None:

@@ -540,6 +540,12 @@ def _launchd_path(uv_path: Path) -> str:
     return scheduled_path(uv_path, _LAUNCHD_DEFAULT_PATH)
 
 
+# How far a pass steps back for the person at the machine. launchd's "Background"
+# also caps its disk and its cores: the same pass took 8 to 11 times longer, and
+# held its memory and its locks for all of it (measured 2026-12-22).
+_LAUNCHD_NICE = 10
+
+
 def _launchd_job(root: Path, state_root: Path, uv_path: Path, kind: str) -> bytes:
     label = f"io.github.ekgardt.llm-wiki.{kind}"
     log_path = Path(state_root).resolve() / "logs" / f"scheduled-{kind}.log"
@@ -551,7 +557,8 @@ def _launchd_job(root: Path, state_root: Path, uv_path: Path, kind: str) -> byte
             "PATH": _launchd_path(uv_path),
         },
         "Label": label,
-        "ProcessType": "Background",
+        "Nice": _LAUNCHD_NICE,
+        "ProcessType": "Standard",
         "ProgramArguments": _scheduled_arguments(root, uv_path, kind),
         "StandardErrorPath": str(log_path),
         "StandardOutPath": str(log_path),

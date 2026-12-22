@@ -12,6 +12,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 
 import inference_threads  # noqa: E402
+import mlx_models  # noqa: E402
 import reranker  # noqa: E402
 import reranker_metal  # noqa: E402
 import search_memory  # noqa: E402
@@ -50,6 +51,7 @@ def metal(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(reranker, "_have_reranker_deps", lambda: True)
     monkeypatch.setattr(reranker, "_reranker_bundle", None)
     monkeypatch.setattr(reranker, "_reranker_unavailable_reason", None)
+    monkeypatch.setattr(mlx_models, "_chosen", False)
     monkeypatch.setattr(reranker_metal, "supported", lambda *_identity: True)
     monkeypatch.setattr(reranker_metal, "MetalCrossEncoder", Model)
     monkeypatch.setattr(reranker_metal, "give_memory_back", give_back)

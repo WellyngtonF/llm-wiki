@@ -1604,6 +1604,7 @@ def _partition_assertions(source_ids) -> list[dict]:
     return [
         {
             "assertion_id": f"assertion:{index}",
+            "edge_type": "CALLS",
             "source_node_id": "node:shared",
             "target_node_id": f"node:{index}",
         }

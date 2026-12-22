@@ -38,6 +38,7 @@ from project_journal import (
     CheckpointReducer,
     recover_project_handoff,
 )
+from reliable_memory import shared_operational_connections
 from secret_redact import redact_secrets
 from session_start_project_state import working_repository
 from work_state import Placement, Unregistered, placement_of, work_state_store
@@ -3329,6 +3330,30 @@ def _publish_capture_files_and_task(
         )
 
 
+def _stored_capture_intent(state_root: Path, encoded: bytes, relatives: Sequence[str]) -> bytes:
+    """The bytes to publish: the ones already there when they hold this same record.
+
+    A file is create-only and the queue remembers its digest. A record published
+    again must repeat the first bytes, whichever release or zlib wrote them.
+    """
+    import capture_intent_file
+    from reliable_memory import read_runtime_bytes
+
+    for relative in relatives:
+        try:
+            present = read_runtime_bytes(
+                state_root / relative,
+                state_root,
+                max_bytes=MAX_CAPTURE_INTENT_BYTES,
+                owner_only=True,
+            )
+            if capture_intent_file.readable(present) == encoded:
+                return present
+        except (OSError, ValueError):
+            continue
+    return capture_intent_file.stored(encoded)
+
+
 def _publish_durable_capture_intent(
     envelope: EventEnvelope,
     payload: Mapping[str, Any],
@@ -3344,18 +3369,18 @@ def _publish_durable_capture_intent(
         return None
     record, encoded = fitted
     intent_id = str(record["intent_id"])
-    intent_sha256 = sha256_bytes(encoded)
     pending_relative, ready_relative = _capture_relative_paths(intent_id)
     state_root = Path(STATE_ROOT).resolve(strict=True)
     _ensure_capture_intent_directories(state_root, intent_id)
+    file_bytes = _stored_capture_intent(state_root, encoded, (ready_relative, pending_relative))
     queue = active_memory_queue(Path(ROOT), state_root)
     coordinator = active_markdown_coordinator(Path(ROOT), state_root)
     _publish_capture_files_and_task(
         queue,
         coordinator,
         intent_id=intent_id,
-        payload=encoded,
-        intent_sha256=intent_sha256,
+        payload=file_bytes,
+        intent_sha256=sha256_bytes(file_bytes),
         pending_relative=pending_relative,
         ready_relative=ready_relative,
     )
@@ -3942,7 +3967,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         mode = _cli_mode(args)
         if mode is not None:
             return mode(args)
-        output = _run_cli_event(args)
+        with shared_operational_connections():
+            output = _run_cli_event(args)
     except (Exception, SystemExit) as error:  # noqa: BLE001
         _record_cli_capture_failure(args, error)
         # The reason on the hook's own stderr, not only in the failure log:
