@@ -6,7 +6,21 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+
+- **A compile costs about an eighth of the CPU it did.** Measured with a fake model on
+  one vault of about 800 pages, with byte-identical prompts: 76.2 s of CPU became
+  11.0 s, and 89.8 s of wall time became 19.7 s. It opened the transaction ledger once
+  per receipt, and every open started `/sbin/mount` on macOS. It now asks all its
+  receipt questions over one connection, and the mount table comes from the kernel. One
+  process also remembers that an unchanged runtime database passed its integrity check
+  (ADR 0014), so the hooks read the whole ledger less often.
+
 ### Fixed
+
+- **An update that changes no byte of the state leaves no file behind.** Each one left
+  a `.state.json.previous.*.tmp` in `run/`, because POSIX renames nothing when both
+  names are already the same file.
 
 - **The transaction ledger no longer outgrows its bound** (ADR 0014). Each compile
   recorded one precondition per live page, about 105 KB, in a ledger that keeps every

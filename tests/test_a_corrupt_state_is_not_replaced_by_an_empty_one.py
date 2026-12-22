@@ -55,3 +55,13 @@ def test_with_no_readable_version_nothing_is_written(state_dir):
         memory_state.update_state(_mark("captured"))
 
     assert memory_state.STATE_FILE.read_text(encoding="utf-8") == "{ torn"
+
+
+def test_an_update_that_changes_nothing_leaves_no_file_behind(state_dir):
+    for _ in range(4):
+        memory_state.update_state(_mark("consolidated"))
+
+    assert [path.name for path in state_dir.iterdir() if path.suffix == ".tmp"] == []
+    assert json.loads((state_dir / "state.json.previous").read_text(encoding="utf-8")) == {
+        "consolidated": True
+    }

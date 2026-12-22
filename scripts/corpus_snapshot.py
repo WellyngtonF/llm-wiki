@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import contextlib
+import copy
+import functools
 import hashlib
 import json
 import os
@@ -1429,6 +1431,13 @@ class Frontmatter:
 
 
 def _frontmatter_mapping(raw: bytes) -> tuple[dict[str, Any], str | None]:
+    mapping, problem = _parsed_frontmatter(raw)
+    return copy.deepcopy(mapping), problem
+
+
+@functools.lru_cache(maxsize=4096)
+def _parsed_frontmatter(raw: bytes) -> tuple[dict[str, Any], str | None]:
+    """One YAML parse per distinct block; a caller may edit the copy it is given."""
     try:
         value = yaml.safe_load(raw.decode("utf-8", errors="strict"))
     except (UnicodeDecodeError, yaml.YAMLError) as exc:

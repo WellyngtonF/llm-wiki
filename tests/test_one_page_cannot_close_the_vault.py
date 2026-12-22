@@ -89,3 +89,15 @@ def test_an_unreadable_bound_is_stored_as_written_so_old_rows_still_match(vault)
     write(vault / "knowledge/notes/when.md", "---\ntype: concept\nvalid_from: someday\n---\n# When\n")
 
     assert [source.metadata.valid_from for source in collect_corpus(vault).sources] == ["someday"]
+
+
+def test_a_reader_that_edits_its_metadata_does_not_change_the_next_reading():
+    """The YAML of one block is parsed once; every reader still gets its own copy."""
+    from corpus_snapshot import read_frontmatter
+
+    page = b"---\ntype: concept\ntags: [alpha]\n---\nbody\n"
+    first = read_frontmatter(page)
+    first.mapping["tags"].append("beta")
+    first.mapping["type"] = "decision"
+
+    assert read_frontmatter(page).mapping == {"type": "concept", "tags": ["alpha"]}

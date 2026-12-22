@@ -24,6 +24,7 @@ from reliable_memory import (
     OperationalDatabaseContract,
     canonical_json_bytes,
     capture_runtime_file_identity,
+    database_structure_sound,
     durable_publish_file,
     open_readonly_operational_db,
     publish_runtime_file,
@@ -345,8 +346,7 @@ def _validate_active_database_reference(
         )
     ) as database:
         complete = _database_schema_complete(database_name, database)
-        integrity = database.execute("PRAGMA integrity_check").fetchall()
-        foreign_keys = database.execute("PRAGMA foreign_key_check").fetchall()
+        sound = database_structure_sound(database)
         observed = {
             "application_id": database.execute("PRAGMA application_id").fetchone()[0],
             "user_version": database.execute("PRAGMA user_version").fetchone()[0],
@@ -355,7 +355,7 @@ def _validate_active_database_reference(
             "foreign_keys": database.execute("PRAGMA foreign_keys").fetchone()[0],
             "trusted_schema": database.execute("PRAGMA trusted_schema").fetchone()[0],
         }
-    _require_database_health(complete, integrity, foreign_keys)
+    _require_database_health(complete, sound)
     _require_database_metadata(record, observed)
 
 
@@ -375,20 +375,11 @@ def _database_schema_complete(database_name: str, database: sqlite3.Connection) 
     raise ValueError("unknown operational database")
 
 
-def _require_database_health(
-    complete: bool, integrity: list[sqlite3.Row], foreign_keys: list[sqlite3.Row]
-) -> None:
-    failures = (
-        (not complete, "active database schema is incomplete"),
-        (
-            len(integrity) != 1 or integrity[0][0] != "ok",
-            "active database integrity check failed",
-        ),
-        (bool(foreign_keys), "active database foreign key check failed"),
-    )
-    for failed, message in failures:
-        if failed:
-            raise ValueError(message)
+def _require_database_health(complete: bool, sound: bool) -> None:
+    if not complete:
+        raise ValueError("active database schema is incomplete")
+    if not sound:
+        raise ValueError("active database integrity or foreign key check failed")
 
 
 def _require_database_metadata(

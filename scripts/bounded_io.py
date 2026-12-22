@@ -89,7 +89,7 @@ def _acceptable_ancestor(parent: Path) -> bool:
     info = parent.lstat()
     if getattr(info, "st_file_attributes", 0) & 0x400:
         return False
-    if parent.is_symlink():
+    if stat.S_ISLNK(info.st_mode):
         return _system_symlink(parent) and parent.is_dir()
     return stat.S_ISDIR(info.st_mode)
 
@@ -100,8 +100,9 @@ def _require_byte_limit(max_bytes: object) -> None:
 
 
 def _require_safe_ancestors(path: Path, label: str, deadline: float | None) -> None:
+    root = Path(path.anchor)
     for parent in path.parents:
-        if parent == Path(parent.anchor):
+        if parent == root:
             break
         _check_deadline(deadline, label)
         if not _acceptable_ancestor(parent):

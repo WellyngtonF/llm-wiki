@@ -486,6 +486,7 @@ def test_filesystem_health_rejects_network_mounts_on_supported_platforms(
     monkeypatch.setattr(reliable_memory, "_platform_system", lambda: system)
     monkeypatch.setattr(reliable_memory, "_read_posix_mount_data", lambda: (mount_data, False))
     monkeypatch.setattr(reliable_memory, "_query_darwin_mounts", lambda: darwin_data)
+    monkeypatch.setattr(reliable_memory, "_native_darwin_mounts", lambda: None)
     if system != "Windows":
         monkeypatch.setattr(type(Path("/")), "resolve", lambda self, *, strict=False: self)
     if system == "Windows":

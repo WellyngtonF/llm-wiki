@@ -590,6 +590,10 @@ def _keep_previous(readable: bool) -> None:
         os.link(STATE_FILE, staged)
         os.replace(staged, _previous_state_file())
     except OSError:
+        pass
+    finally:
+        # POSIX renames nothing when both names are already the same file, which is
+        # the case after an update that changed no byte.
         staged.unlink(missing_ok=True)
 
 

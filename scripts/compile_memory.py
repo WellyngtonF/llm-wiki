@@ -2028,6 +2028,9 @@ def _described_candidates(
     return tuple(candidates[:CATALOG_DESCRIBED_MAX])
 
 
+# Every prompt the packing measures lists every note, so one run asks for the same
+# entry hundreds of times. Callers only read it.
+@functools.lru_cache(maxsize=4096)
 def _catalog_entry(target: TargetSnapshot) -> dict[str, object] | None:
     """What one note offers for reuse, or None when no operation could name it.
 
@@ -5684,8 +5687,9 @@ def _run(
     ENTRY_PROJECTS.reset()
     state = load_state()
     coordinator = active_or_legacy_coordinator(ROOT, STATE_ROOT)
-    dailies = select_dailies(args, state, coordinator=coordinator)
-    _repair_compile_mirror(coordinator)
+    with coordinator.committed_ledger() as ledger:
+        dailies = select_dailies(args, state, coordinator=ledger)
+        _repair_compile_mirror(ledger)
     _require_compile_active(deadline, cancelled)
     if not dailies:
         print("compile_memory: no changed daily logs; nothing to do.")
@@ -5693,7 +5697,8 @@ def _run(
         return 0
 
     _announce_compile(args, dailies)
-    inputs = snapshot_compile_inputs(dailies, compiled=_receipt_predicate(coordinator))
+    with coordinator.committed_ledger() as ledger:
+        inputs = snapshot_compile_inputs(dailies, compiled=_receipt_predicate(ledger))
     try:
         packing = plan_compile_batches(inputs, model=None)
     except Exception as exc:  # noqa: BLE001 - provider/cache boundary is fail-closed
@@ -5911,14 +5916,15 @@ def _mirror_digests(batch: CompileBatch, coordinator: MarkdownCoordinator) -> di
     call a fully compiled day stale for ever. The mirror now names the whole
     file, and only once every part of it carries a receipt.
     """
-    compiled = _receipt_predicate(coordinator)
     digests = {
         Path(item.logical_path).name: item.sha256 for item in batch.inputs.dailies
     }
-    for logical_path in sorted({item.logical_path for item in batch.inputs.dailies}):
-        whole = _whole_daily_digest(logical_path, compiled)
-        if whole is not None:
-            digests[Path(logical_path).name] = whole
+    with coordinator.committed_ledger() as ledger:
+        compiled = _receipt_predicate(ledger)
+        for logical_path in sorted({item.logical_path for item in batch.inputs.dailies}):
+            whole = _whole_daily_digest(logical_path, compiled)
+            if whole is not None:
+                digests[Path(logical_path).name] = whole
     return digests
 
 

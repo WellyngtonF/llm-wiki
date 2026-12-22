@@ -15,6 +15,7 @@ import secrets
 import sqlite3
 import stat
 import subprocess
+import sys
 import time
 import unicodedata
 import warnings
@@ -206,6 +207,9 @@ def _posix_mount_table() -> list[tuple[str, str]]:
     mounts = _parse_posix_mounts(mount_data, is_mountinfo=is_mountinfo)
     if mounts or _platform_system() != "Darwin":
         return mounts
+    native = _native_darwin_mounts()
+    if native is not None:
+        return native
     return _parse_darwin_mounts(_query_darwin_mounts())
 
 
@@ -240,6 +244,79 @@ def _read_posix_mount_data() -> tuple[str, bool]:
         except OSError:
             continue
     return "", True
+
+
+class _DarwinStatfs(ctypes.Structure):
+    """`struct statfs` of `<sys/mount.h>`, in its 64-bit-inode layout."""
+
+    _fields_ = [
+        ("f_bsize", ctypes.c_uint32),
+        ("f_iosize", ctypes.c_int32),
+        ("f_blocks", ctypes.c_uint64),
+        ("f_bfree", ctypes.c_uint64),
+        ("f_bavail", ctypes.c_uint64),
+        ("f_files", ctypes.c_uint64),
+        ("f_ffree", ctypes.c_uint64),
+        ("f_fsid", ctypes.c_int32 * 2),
+        ("f_owner", ctypes.c_uint32),
+        ("f_type", ctypes.c_uint32),
+        ("f_flags", ctypes.c_uint32),
+        ("f_fssubtype", ctypes.c_uint32),
+        ("f_fstypename", ctypes.c_char * 16),
+        ("f_mntonname", ctypes.c_char * 1024),
+        ("f_mntfromname", ctypes.c_char * 1024),
+        ("f_flags_ext", ctypes.c_uint32),
+        ("f_reserved", ctypes.c_uint32 * 7),
+    ]
+
+
+_MNT_NOWAIT = 2
+_MAX_DARWIN_MOUNTS = 4096
+
+
+def _darwin_getfsstat() -> Callable[..., int] | None:
+    """The 64-bit-inode `getfsstat`; Intel exports it under a suffixed name."""
+    if sys.platform != "darwin":
+        return None
+    try:
+        library = ctypes.CDLL(None)
+    except OSError:
+        return None
+    function = getattr(library, "getfsstat$INODE64", None) or getattr(library, "getfsstat", None)
+    if function is None:
+        return None
+    function.argtypes = (ctypes.c_void_p, ctypes.c_int, ctypes.c_int)
+    function.restype = ctypes.c_int
+    return function
+
+
+def _native_darwin_mounts() -> list[tuple[str, str]] | None:
+    """The mounts the kernel reports now, or None when it cannot be asked.
+
+    `/sbin/mount` prints this same table, but a process per database open was
+    most of what a compile did before its first model call.
+    """
+    getfsstat = _darwin_getfsstat()
+    if getfsstat is None:
+        return None
+    capacity = getfsstat(None, 0, _MNT_NOWAIT) + 8
+    while 8 < capacity <= _MAX_DARWIN_MOUNTS:
+        entries = (_DarwinStatfs * capacity)()
+        count = getfsstat(entries, ctypes.sizeof(entries), _MNT_NOWAIT)
+        if count <= 0:
+            return None
+        if count < capacity:
+            return [_darwin_mount(entry) for entry in entries[:count]]
+        # A full buffer may be a truncated table: ask again with more room.
+        capacity *= 2
+    return None
+
+
+def _darwin_mount(entry: _DarwinStatfs) -> tuple[str, str]:
+    return (
+        os.fsdecode(entry.f_mntonname),
+        entry.f_fstypename.decode("ascii", errors="replace").casefold(),
+    )
 
 
 def _query_darwin_mounts() -> str:
@@ -814,6 +891,51 @@ def _require_replayed_journal(path: Path, error: sqlite3.OperationalError) -> No
         raise error
     if not _replayed_hot_journal(path):
         raise error
+
+
+# How long a file must have been still before a check of it is remembered: a stamp
+# newer than this could be shared by a write that lands in the same clock tick.
+# Same margin and same reasoning as `search_memory._SEAL_STAMP_SETTLE_NS`.
+_SETTLED_FILE_NS = 20_000_000
+_SOUND_DATABASES: dict[str, tuple[int, ...]] = {}
+
+
+def _database_file_identity(path: str) -> tuple[int, ...] | None:
+    """What changes whenever the file's bytes do, or None when nothing can say so.
+
+    Windows reports a creation time as `st_ctime`, which a rewrite does not move.
+    """
+    if os.name == "nt":
+        return None
+    try:
+        info = os.stat(path)
+    except OSError:
+        return None
+    if time.time_ns() - max(info.st_mtime_ns, info.st_ctime_ns) < _SETTLED_FILE_NS:
+        return None
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def database_structure_sound(database: sqlite3.Connection) -> bool:
+    """Whether SQLite reports every page and every reference of this file intact.
+
+    The check reads the whole file, and one process opens the same database many
+    times. A sound answer is remembered for exactly the file it was given about;
+    any write since asks again, and a fault is never remembered.
+    """
+    path = database.execute("PRAGMA database_list").fetchone()[2]
+    # Changes still inside a transaction are not in the file yet, so it cannot vouch.
+    identity = None if database.in_transaction else _database_file_identity(path)
+    if identity is not None and _SOUND_DATABASES.get(path) == identity:
+        return True
+    integrity = database.execute("PRAGMA integrity_check").fetchall()
+    if len(integrity) != 1 or integrity[0][0] != "ok":
+        return False
+    if database.execute("PRAGMA foreign_key_check").fetchall():
+        return False
+    if identity is not None and _database_file_identity(path) == identity:
+        _SOUND_DATABASES[path] = identity
+    return True
 
 
 def open_readonly_operational_db(

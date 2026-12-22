@@ -2353,6 +2353,52 @@ def test_the_retry_receipt_names_the_transaction_that_committed_it(vault):
     ) == (False, True, "committed", True), (
         "the receipt names the identity, not the attempt"
     )
+    with coordinator.committed_ledger() as ledger:
+        assert ledger.committed_attempt(identity) == committed
+        assert ledger.committed_attempt("compile:never-run") is None
+
+
+def test_an_idle_compile_opens_the_ledger_as_often_for_many_days_as_for_one(
+    vault, monkeypatch
+):
+    """One open per receipt was most of a compile's CPU before its first model call."""
+    root, state_root = vault
+    import compile_memory
+    import markdown_transaction
+
+    opened = []
+    connect = markdown_transaction.open_operational_db
+    monkeypatch.setattr(
+        markdown_transaction,
+        "open_operational_db",
+        lambda *args, **kwargs: opened.append(1) or connect(*args, **kwargs),
+    )
+
+    def idle_opens(days):
+        for day in days:
+            path = root / f"knowledge/daily/2026-07-{day:02d}.md"
+            path.write_bytes(_daily(root).read_bytes().replace(b"2026-07-14", b"2026-07-%02d" % day))
+            inputs = compile_memory.snapshot_compile_inputs([path])
+            [batch] = compile_memory.pack_compile_batches(inputs, model=None)
+            compile_memory.apply_compile_plan(
+                inputs,
+                {"schema_version": "compile-plan/v2", "operations": []},
+                action_key="9" * 64,
+                trigger="manual",
+                coordinator=MarkdownCoordinator(root, state_root),
+                completed_at="2026-07-14T12:30:00Z",
+                batch=batch,
+                provider_budget={"provider": "fake", "model": "fake", "max_output_tokens": 4000},
+            )
+        opened.clear()
+        coordinator = MarkdownCoordinator(root, state_root)
+        with coordinator.committed_ledger() as ledger:
+            args = Namespace(file=None)
+            assert compile_memory.select_dailies(args, {}, coordinator=ledger) == []
+            compile_memory._repair_compile_mirror(ledger)
+        return len(opened)
+
+    assert idle_opens([14]) == idle_opens([15, 16, 17])
 
 
 def test_the_quarantined_attempt_is_kept_and_named_as_the_parent(vault):

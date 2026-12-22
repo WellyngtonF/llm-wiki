@@ -54,6 +54,7 @@ from reliable_memory import (
     _set_owner_only,
     begin_immediate,
     canonical_json_bytes,
+    database_structure_sound,
     durable_publish_file,
     fsync_directory,
     fsync_file,
@@ -1561,9 +1562,7 @@ def _require_v3_invariants(database: sqlite3.Connection) -> None:
 
 
 def _require_v3_integrity(database: sqlite3.Connection) -> None:
-    integrity = database.execute("PRAGMA integrity_check").fetchall()
-    foreign_keys = database.execute("PRAGMA foreign_key_check").fetchall()
-    if len(integrity) != 1 or integrity[0][0] != "ok" or foreign_keys:
+    if not database_structure_sound(database):
         raise _coordinator_migration_error(
             "coordinator_v3_validation_failed",
             "coordinator v3 database invariant failed",
@@ -4837,6 +4836,63 @@ def _delete_windows_handle(file_handle: int) -> None:
         raise OSError(ctypes.get_last_error(), "cannot delete Windows target")
 
 
+def _record_in(database: sqlite3.Connection, transaction_id: str) -> TransactionRecord | None:
+    row = database.execute(
+        'SELECT * FROM "transaction" WHERE id = ?', (transaction_id,)
+    ).fetchone()
+    if row is None:
+        return None
+    operation_rows = list(
+        database.execute(
+            'SELECT * FROM "operation" WHERE transaction_id = ? ORDER BY position',
+            (transaction_id,),
+        )
+    )
+    return TransactionRecord(
+        id=row["id"],
+        operation_id=row["operation_id"],
+        state=row["state"],
+        operations=tuple(
+            MarkdownOperation(
+                operation["kind"],
+                operation["path"],
+                operation["before_hash"],
+                operation["after_hash"],
+            )
+            for operation in operation_rows
+        ),
+        preconditions=json.loads(row["preconditions_json"]),
+        created_at=row["created_at"],
+        updated_at=row["updated_at"],
+        parent_transaction_id=row["parent_transaction_id"],
+        error_code=row["error_code"],
+    )
+
+
+class CommittedLedger:
+    """The committed attempts of one coordinator, read over one open connection."""
+
+    def __init__(self, database: sqlite3.Connection) -> None:
+        self._database = database
+
+    def committed_attempt(self, operation_id: str) -> TransactionRecord | None:
+        """See `MarkdownCoordinator.committed_attempt`."""
+        row = self._database.execute(
+            'SELECT id FROM "transaction" WHERE operation_id = ? AND state = \'committed\'',
+            (operation_id,),
+        ).fetchone()
+        if row is None:
+            row = self._database.execute(
+                'SELECT id FROM "transaction" WHERE operation_id LIKE ? ESCAPE ? '
+                "AND state = 'committed' ORDER BY created_at DESC, rowid DESC "
+                "LIMIT 1",
+                (_like_prefix(operation_id) + "#%", LIKE_ESCAPE),
+            ).fetchone()
+        if row is None:
+            return None
+        return _record_in(self._database, row["id"])
+
+
 class MarkdownCoordinator:
     """Prepare and apply durable multi-file Markdown transactions."""
 
@@ -5540,22 +5596,19 @@ class MarkdownCoordinator:
         Callers still have to prove the bytes: this only says which attempt to
         ask.
         """
-        record = self._record_for_operation_id(operation_id)
-        if record is not None and record.state == "committed":
-            return record
-        return self._committed_attempt_by_ordinal(operation_id)
+        with self.committed_ledger() as ledger:
+            return ledger.committed_attempt(operation_id)
 
-    def _committed_attempt_by_ordinal(self, operation_id: str):
+    @contextlib.contextmanager
+    def committed_ledger(self) -> Iterator[CommittedLedger]:
+        """Many `committed_attempt` questions over one connection.
+
+        A compile asks about every receipt in the vault. Opening the database
+        costs far more than the question, so a caller with many asks here. No
+        transaction stays open between two questions, so writers are not held.
+        """
         with self._connect() as database:
-            row = database.execute(
-                'SELECT id FROM "transaction" WHERE operation_id LIKE ? ESCAPE ? '
-                "AND state = 'committed' ORDER BY created_at DESC, rowid DESC "
-                "LIMIT 1",
-                (_like_prefix(operation_id) + "#%", LIKE_ESCAPE),
-            ).fetchone()
-        if row is None:
-            return None
-        return self._record(row["id"])
+            yield CommittedLedger(database)
 
     def attempt_operation_id(self, operation_id: str) -> tuple[str, str | None]:
         """The id this attempt must use, and the quarantined one it follows.
@@ -9380,36 +9433,7 @@ class MarkdownCoordinator:
 
     def _record_if_present(self, transaction_id: str) -> TransactionRecord | None:
         with self._connect() as database:
-            row = database.execute(
-                'SELECT * FROM "transaction" WHERE id = ?', (transaction_id,)
-            ).fetchone()
-            if row is None:
-                return None
-            operation_rows = list(
-                database.execute(
-                    'SELECT * FROM "operation" WHERE transaction_id = ? ORDER BY position',
-                    (transaction_id,),
-                )
-            )
-        return TransactionRecord(
-            id=row["id"],
-            operation_id=row["operation_id"],
-            state=row["state"],
-            operations=tuple(
-                MarkdownOperation(
-                    operation["kind"],
-                    operation["path"],
-                    operation["before_hash"],
-                    operation["after_hash"],
-                )
-                for operation in operation_rows
-            ),
-            preconditions=json.loads(row["preconditions_json"]),
-            created_at=row["created_at"],
-            updated_at=row["updated_at"],
-            parent_transaction_id=row["parent_transaction_id"],
-            error_code=row["error_code"],
-        )
+            return _record_in(database, transaction_id)
 
     def _artifacts_pruned(self, transaction_id: str) -> bool:
         """Whether `prune` already removed this transaction's plan and images."""
