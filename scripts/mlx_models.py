@@ -1,12 +1,13 @@
 """The two pinned models on Apple's GPU through MLX, without PyTorch (ADR 0018).
 
-For the shared server on an Apple-silicon Mac. PyTorch and the libraries over it
-take about 280 MB before any weight is read, and the server only encodes short
-questions and scores passages. Three things keep the models small:
+PyTorch and the libraries over it take about 280 MB before any weight is read,
+and this product only encodes texts and scores passages. The encoder loads here in
+every process, the cross-encoder only in the shared server. Three things keep the
+models small:
 
 - the word table, most of both models, stays mapped from the weights file, and
   only the rows a text uses are read;
-- the cross-encoder's layers are held at 8 bits, the question encoder's at 16;
+- the cross-encoder's layers are held at 8 bits, the text encoder's at 16;
 - each tensor goes from the file to the GPU by itself, so loading never holds
   the whole model.
 
@@ -19,6 +20,7 @@ import gc
 import hashlib
 import importlib.util
 import json
+import os
 import platform
 import struct
 import sys
@@ -52,6 +54,9 @@ BUFFER_CACHE_BYTES = 32 << 20
 # are the same. Each group is compiled, and the next is described while one
 # still runs, which takes a tenth off the time.
 LAYERS_AT_A_TIME = 3
+# Texts encoded at once. Four at a time take two thirds of the time of one at a
+# time; eight and more hold more memory and are no faster.
+TEXTS_AT_A_TIME = 4
 # Scores kept for batches already seen, as many as 32 questions send.
 REMEMBERED_BATCHES = 320
 
@@ -65,7 +70,7 @@ _chosen = False
 
 
 def choose() -> None:
-    """Called by the shared server; every other process keeps its own loaders."""
+    """Called by the shared server; elsewhere the reranker keeps its own loaders."""
     global _chosen
     _chosen = True
 
@@ -82,14 +87,19 @@ def holds(model: str, revision: str) -> bool:
     return all(model_cache.cached_file(model, revision, name) for name in MODEL_FILES)
 
 
+def usable(model: str, revision: str) -> bool:
+    """Whether that model can load here."""
+    return available() and holds(model, revision)
+
+
 def serves(model: str, revision: str) -> bool:
-    """Whether this process should load that model here."""
-    return _chosen and available() and holds(model, revision)
+    """Whether this process should load the reranker here."""
+    return _chosen and usable(model, revision)
 
 
 def loaded(kind: Callable[[str, str], Any], model: str, revision: str) -> Any | None:
     """The model, or None where the caller should use PyTorch instead."""
-    if not serves(model, revision):
+    if not usable(model, revision):
         return None
     try:
         return kind(model, revision)
@@ -179,19 +189,102 @@ class _Weights:
 
         return mx.array(self.mapped(name).astype(numpy.float16))
 
+    def quantized(self, name: str) -> tuple[Any, Any, Any]:
+        import mlx.core as mx
+
+        return tuple(mx.quantize(self.half(name), QUANTIZED_GROUP, QUANTIZED_BITS))
+
+
+# What `quantized` returns, as the kept file names it.
+QUANTIZED_PARTS = ("weight", "scales", "biases")
+
+
+class _KeptWeights:
+    """The same tensors as the GPU holds them, kept in one file after the first load.
+
+    Quantizing reads 2.2 GB and takes most of a load. The word table is not
+    kept: it stays mapped from the weights file.
+    """
+
+    def __init__(self, weights: _Weights, path: Path) -> None:
+        self._weights = weights
+        self._path = path
+        self._kept = _read_kept(path)
+        self._made: dict[str, Any] = {}
+        self.mapped = weights.mapped
+
+    def half(self, name: str) -> Any:
+        return self._part(name, lambda: self._weights.half(name))
+
+    def quantized(self, name: str) -> tuple[Any, Any, Any]:
+        names = [f"{name}.{part}" for part in QUANTIZED_PARTS]
+        if not all(part in self._kept for part in names):
+            self._made.update(zip(names, self._weights.quantized(name)))
+        return tuple(self._part(part, lambda: self._made[part]) for part in names)
+
+    def _part(self, name: str, make: Callable[[], Any]) -> Any:
+        if name in self._kept:
+            return self._kept.pop(name)
+        self._made[name] = make()
+        return self._made[name]
+
+    def keep(self) -> None:
+        """Write the file if anything had to be made. It only saves time."""
+        made, self._made, self._kept = self._made, {}, {}
+        if not made:
+            return
+        try:
+            _write_kept(self._path, made)
+        except (OSError, RuntimeError) as error:
+            print(f"mlx_models: {self._path.name} not kept ({error})", file=sys.stderr)
+
+
+def _read_kept(path: Path) -> dict[str, Any]:
+    import mlx.core as mx
+
+    try:
+        return dict(mx.load(str(path))) if path.is_file() else {}
+    except (OSError, RuntimeError, ValueError):
+        return {}
+
+
+def _write_kept(path: Path, tensors: dict[str, Any]) -> None:
+    """Whole or not at all, and the only one: a changed key replaces the old file."""
+    import mlx.core as mx
+
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    partial_file = path.with_name(f"{path.stem}.{os.getpid()}.partial{path.suffix}")
+    try:
+        mx.save_safetensors(str(partial_file), tensors)
+        os.replace(partial_file, path)
+    finally:
+        partial_file.unlink(missing_ok=True)
+    for other in path.parent.glob(f"*{path.suffix}"):
+        if other != path:
+            other.unlink(missing_ok=True)
+
+
+def _kept_file(model: str, revision: str) -> Path:
+    """Named after all that decides its bytes. A revision never changes its weights."""
+    from memory_state import STATE_ROOT
+
+    name = f"{model.replace('/', '--')}-{revision}-int{QUANTIZED_BITS}g{QUANTIZED_GROUP}"
+    return Path(STATE_ROOT) / "cache" / "models" / "mlx" / f"{name}.safetensors"
+
+
+_Source = _Weights | _KeptWeights
+
 
 class _Linear:
     """One projection, at 8 bits or at 16."""
 
-    def __init__(self, weights: _Weights, name: str, *, quantized: bool) -> None:
+    def __init__(self, weights: _Source, name: str, *, quantized: bool) -> None:
         import mlx.core as mx
 
-        weight = weights.half(f"{name}.weight")
+        weight = f"{name}.weight"
+        self._weight = weights.quantized(weight) if quantized else (weights.half(weight),)
         self._bias = weights.half(f"{name}.bias")
         self._quantized = quantized
-        self._weight = (
-            tuple(mx.quantize(weight, QUANTIZED_GROUP, QUANTIZED_BITS)) if quantized else (weight,)
-        )
         mx.eval(*self._weight, self._bias)
 
     def __call__(self, rows: Any) -> Any:
@@ -212,7 +305,7 @@ class _Linear:
 
 
 class _Norm:
-    def __init__(self, weights: _Weights, name: str, epsilon: float) -> None:
+    def __init__(self, weights: _Source, name: str, epsilon: float) -> None:
         import mlx.core as mx
 
         self._weight = weights.half(f"{name}.weight")
@@ -230,7 +323,7 @@ class _Layer:
     """One block of the encoder: attention, then the feed-forward step."""
 
     def __init__(
-        self, weights: _Weights, name: str, heads: int, epsilon: float, *, quantized: bool
+        self, weights: _Source, name: str, heads: int, epsilon: float, *, quantized: bool
     ) -> None:
         def linear(part: str) -> _Linear:
             return _Linear(weights, f"{name}.{part}", quantized=quantized)
@@ -263,7 +356,7 @@ class _Layer:
 class _Encoder:
     """The transformer both models are: BERT and XLM-RoBERTa differ in one offset."""
 
-    def __init__(self, weights: _Weights, config: dict, prefix: str, *, quantized: bool) -> None:
+    def __init__(self, weights: _Source, config: dict, prefix: str, *, quantized: bool) -> None:
         import mlx.core as mx
 
         if config["model_type"] not in FIRST_POSITION or config["hidden_act"] != "gelu":
@@ -334,40 +427,48 @@ def _opened(model: str, revision: str) -> tuple[Tokenizer, dict, _Weights]:
     )
 
 
-class QuestionEncoder:
+class TextEncoder:
     """The dual encoder, with the one method of `SentenceTransformer` this product calls."""
 
     def __init__(self, model: str, revision: str) -> None:
         self._tokenizer, config, weights = _opened(model, revision)
         with _gpu:
             self._encoder = _Encoder(weights, config, "", quantized=False)
+        self._width = config["hidden_size"]
 
     def encode(self, texts: Sequence[str], **_presentation: object) -> Any:
         """One unit vector per text: the mean of its tokens, as the model was trained."""
         import numpy
 
-        return numpy.stack([self._vector(text) for text in texts])
+        rows = [single(self._tokenizer.ids(text)) for text in texts]
+        by_length = sorted(range(len(rows)), key=lambda index: len(rows[index]))
+        vectors = numpy.empty((len(rows), self._width), numpy.float32)
+        for start in range(0, len(rows), TEXTS_AT_A_TIME):
+            batch = by_length[start : start + TEXTS_AT_A_TIME]
+            vectors[batch] = self._vectors(_padded([rows[index] for index in batch]))
+        return vectors
 
-    def _vector(self, text: str) -> Any:
+    def _vectors(self, ids: Any) -> Any:
         import mlx.core as mx
         import numpy
 
-        ids = numpy.array([single(self._tokenizer.ids(text))])
         with _gpu:
-            tokens = numpy.array(self._encoder(ids)[0].astype(mx.float32))
-        mean = tokens.mean(axis=0)
-        return mean / numpy.linalg.norm(mean)
+            read = mx.array(ids != PAD)[:, :, None]
+            totals = (self._encoder(ids).astype(mx.float32) * read).sum(axis=1)
+            return numpy.array(totals / mx.linalg.norm(totals, axis=1, keepdims=True))
 
 
 class CrossEncoder:
     """The reranker. `logits` is its whole use."""
 
     def __init__(self, model: str, revision: str) -> None:
-        self._tokenizer, config, weights = _opened(model, revision)
+        self._tokenizer, config, original = _opened(model, revision)
         with _gpu:
+            weights = _KeptWeights(original, _kept_file(model, revision))
             self._encoder = _Encoder(weights, config, "roberta.", quantized=True)
             self._dense = _Linear(weights, "classifier.dense", quantized=False)
             self._score = _Linear(weights, "classifier.out_proj", quantized=False)
+            weights.keep()
         self._remembered: OrderedDict[tuple[int, bytes], list[float]] = OrderedDict()
 
     def logits(self, pairs: Sequence[tuple[str, str]]) -> list[float]:

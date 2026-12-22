@@ -32,6 +32,7 @@ def _fresh_embedder_state(monkeypatch):
         search_memory, "_embedder_unavailable_reason", None, raising=False
     )
     monkeypatch.setattr(search_memory, "_embedder_announced", set(), raising=False)
+    monkeypatch.setattr(search_memory.mlx_models, "available", lambda: False)
 
 
 def _import_raises(exc: BaseException):
@@ -123,7 +124,7 @@ def test_the_import_probe_records_the_same_reason(monkeypatch):
         _import_raises(ImportError("No module named 'sentence_transformers'")),
     )
 
-    assert search_memory._have_sentence_transformers() is False
+    assert search_memory._can_load_embedder() is False
     assert "import_failed" in (search_memory.embedder_unavailable_reason() or "")
 
 
