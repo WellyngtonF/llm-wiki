@@ -838,8 +838,11 @@ def build_full_generation(
         _check_stop(deadline, cancelled)
         fsync_file(database_path)
         fsync_directory(generation_path)
+        # Only the memory pointer serves retrieval. Keep full search for
+        # activation, including explicit mixed maintenance snapshots.
+        register_code = not activate and _policy_code_roots(policy)
         search_artifact = _generation_search_artifact(
-            snapshot,
+            None if register_code else snapshot,
             generation_path,
             deadline=deadline,
             cancelled=cancelled,

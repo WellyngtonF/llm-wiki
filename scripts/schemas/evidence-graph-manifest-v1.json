@@ -5,6 +5,7 @@
   "required": ["generation_id", "schema_version", "collector_version", "extractor_version", "tokenizer_version", "tokenizer_config_sha256", "embedding_model_id", "embedding_model_revision", "vector_dimensions", "graph_schema_version", "graph_extractor_version", "source_manifest_sha256", "artifacts", "vector_state"],
   "properties": {
     "generation_id": {"type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$"},
+    "code_roots": {"type": "array", "minItems": 1, "items": {"type": "string"}},
     "parent_generation_id": {"type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$"},
     "schema_version": {"enum": ["corpus-generation/v1", "corpus-generation/v2"]},
     "collector_version": {"type": "string", "minLength": 1, "maxLength": 128},
@@ -169,8 +170,7 @@
         "artifacts": {
           "contains": {"properties": {"path": {"const": "source-manifest.json"}}, "required": ["path"]},
           "allOf": [
-            {"contains": {"properties": {"path": {"const": "evidence.sqlite3"}}, "required": ["path"]}},
-            {"contains": {"properties": {"path": {"const": "search.sqlite3"}}, "required": ["path"]}}
+            {"contains": {"properties": {"path": {"const": "evidence.sqlite3"}}, "required": ["path"]}}
           ],
           "items": {
             "properties": {
@@ -184,6 +184,10 @@
     }
   ],
   "allOf": [
+    {
+      "if": {"properties": {"schema_version": {"const": "corpus-generation/v2"}}, "not": {"required": ["code_roots"]}},
+      "then": {"properties": {"artifacts": {"contains": {"properties": {"path": {"const": "search.sqlite3"}}, "required": ["path"]}}}}
+    },
     {
       "if": {"properties": {"graph_schema_version": {"const": "evidence-graph/v3"}}, "required": ["graph_schema_version"]},
       "then": {"required": ["code_capture"]}

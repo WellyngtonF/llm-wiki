@@ -753,3 +753,51 @@ def test_a_code_generation_names_its_roots_and_a_memory_one_does_not(vault, tmp_
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
 
     assert manifest["code_roots"] == ["scripts"]
+
+
+def test_registered_code_needs_no_search_index(vault, monkeypatch):
+    import generation_catalog
+    import repository_index
+    import search_memory
+    from code_graph import find_callers
+    from repository_scope import resolve_repository_scope
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("code must neither build nor open a search index")
+
+    for name in ("build_generation_fts", "validate_generation_fts_artifact", "_generation_connection"):
+        monkeypatch.setattr(search_memory, name, unexpected)
+    root, state = vault
+    _repository(root, {"scripts/alpha.py": ALPHA})
+    first = repository_index.index_repository(root, roots=["scripts"], state_root=state)
+    (root / "scripts/alpha.py").write_text(ALPHA + "# edit\n", encoding="utf-8")
+    second = repository_index.index_repository(root, roots=["scripts"], state_root=state)
+    assert second["parent_generation_id"] == first["generation_id"]
+    assert second["hints"]["status"] == "written"
+    catalog = generation_catalog.GenerationCatalog(state)
+    for receipt in (first, second):
+        directory = catalog.generations_path / receipt["generation_id"]
+        assert not (directory / "search.sqlite3").exists()
+    assert catalog.get_active_for_repository(resolve_repository_scope(root)) is None
+    with pytest.raises(ValueError, match="cannot be activated"):
+        catalog.activate(second["generation_id"], expected_active=None)
+    answer = find_callers("helper", root, with_report=True)
+    assert answer["source_generation"] == second["generation_id"]
+    assert [row["qualified_name"] for row in answer["callers"]] == ["scripts.alpha.caller"]
+
+
+def test_graph_only_registration_requires_the_same_roots_in_the_source_policy(vault):
+    import generation_catalog
+    import repository_index
+    from reliable_memory import canonical_json_bytes
+
+    root, state = vault
+    _repository(root, {"scripts/alpha.py": ALPHA})
+    receipt = repository_index.index_repository(root, roots=["scripts"], state_root=state)
+    catalog = generation_catalog.GenerationCatalog(state)
+    directory = catalog.generations_path / receipt["generation_id"]
+    manifest = json.loads((directory / "manifest.json").read_bytes())
+    manifest["code_roots"] = ["other"]
+    (directory / "manifest.json").write_bytes(canonical_json_bytes(manifest))
+    with pytest.raises(ValueError, match="code roots differ"):
+        catalog.register(receipt["generation_id"])
