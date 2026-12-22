@@ -3043,13 +3043,19 @@ def _capture_transcript_text(path: Path, limit: int = MAX_CAPTURE_EVIDENCE_BYTES
     already recorded for nightly consolidation, because a long session puts its
     decisions early and its outcome late.
 
+    That choice is now the second one. The conversation is a small part of such a
+    file, so it is carried without the tool output around it, and is cut only when
+    it does not fit either (`conversation_excerpt`, ADR 0025). The two ends of the
+    raw file remain for a transcript that holds no conversation we can read.
+
     `limit` is the bound this read keeps to; it is lowered when the text grew too
     much inside its JSON record (`_fitting_capture_record`).
     """
     from bounded_io import read_stable_bytes
+    from conversation_excerpt import conversation_excerpt
 
     if path.stat().st_size > limit:
-        return _capture_excerpt_text(path, limit)
+        return conversation_excerpt(path, limit) or _capture_excerpt_text(path, limit)
     return _evidence_text(read_stable_bytes(path, limit, label="capture transcript"))
 
 

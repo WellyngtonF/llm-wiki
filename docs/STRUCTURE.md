@@ -724,7 +724,9 @@ or nonzero active state remains fail-closed.
 - `knowledge/raw/` — immutable sources. Gitignored (personal). One subtree is
   writable by the runtime: `knowledge/raw/sessions/<date>/<session>.md`, the
   session records of the 2026-08-23 retention decision. It is the only part of
-  `raw/` inside the Markdown transaction's allowed roots.
+  `raw/` inside the Markdown transaction's allowed roots. A conversation longer than
+  one record is also kept in parts, `<session>-part-01.md` and so on, which the nightly
+  writes from the host's transcript (`complete_session_records.py`, ADR 0025).
 - `knowledge/inbox/` — unprocessed staging. Gitignored.
 - `knowledge/feedback/` — correction candidates (JSON). Gitignored.
 

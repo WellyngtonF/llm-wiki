@@ -24,6 +24,12 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- **A long session keeps its middle** (ADR 0025). A transcript over 900 KiB gave its
+  record only the first and last 450 KiB of the raw file, and most of that was tool
+  output. The capture now carries the conversation alone, which nearly always fits. The
+  nightly completes the few that do not, and the records already cut whose transcript
+  still exists.
+
 - **The code index, the lint, the hooks and search do the same work for less.** Every
   output was compared with the previous one and is the same.
   - The code index of this repository takes 37 s instead of 229 s. A finished
