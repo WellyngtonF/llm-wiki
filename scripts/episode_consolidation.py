@@ -39,10 +39,13 @@ MAX_BATCHES_PER_RUN = 20
 # How long a day keeps the marks of what was read. A session is rarely resumed after
 # that, and then it is read from its start; the marks are read with the whole state.
 READ_MARK_DAYS = 31
-MAX_ITEMS = 8
+# A guard against a runaway reply, not a target. A prompt full of whole records gave 9
+# to 16 grounded items on real days; at 8 the rest, paid for, was dropped.
+MAX_ITEMS = 24
 MAX_QUOTE_CHARS = 240
 MAX_TEXT_CHARS = 400
-CONSOLIDATION_MAX_TOKENS = 1200
+# 16 items were 6 400 characters; a reply cut by this bound cannot be read at all.
+CONSOLIDATION_MAX_TOKENS = 4000
 KINDS = ("decision", "lesson", "gotcha", "rule")
 # A rule is procedural memory: it is read before acting, not searched for after.
 # `build_guardrails` collects pattern pages whose summary carries one of these
@@ -729,7 +732,9 @@ def _budget_deadline(seconds: float) -> float | None:
 def _selected_days(args: argparse.Namespace) -> list[str]:
     if not args.all_pending:
         return [args.day or _default_day()]
-    days = pending_days(args.vault, _safe_state(), include_today=args.include_today)
+    # The newest first: a day with a very long session takes several runs, and the
+    # days after it must not wait for them (ADR 0026).
+    days = pending_days(args.vault, _safe_state(), include_today=args.include_today)[::-1]
     if args.limit > 0:
         return days[: args.limit]
     return days

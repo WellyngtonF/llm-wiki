@@ -10,6 +10,9 @@ A record was also read again when nothing in it was new. A session that lasts se
 - **The day stores how far each record was read**: a length, a digest of that beginning, and the size of the file. The next record of the same session, on the same day or on another, is read from there. When the beginning is different, the record is read from its start.
 - **A record that grew after its day was closed reopens the day**, and only the new end is read. Before this, work done after the evening pass was lost when the session did not go on the next day.
 - **A cut record that has its parts beside it is not read.** The parts hold all of it.
+- **A long block the day already said word for word is sent once.** An agent that is woken every few minutes gets the same instructions every time. On one real day this was 14% of the text.
+- **A prompt may give 24 lessons**, not 8. A prompt full of whole records gave 9 to 16 on real days, and the ones after the eighth were dropped.
+- **The newest pending day is read first.** A day with a very long session takes several nights, and the days after it must not wait.
 - **The nightly step may start new calls for 900 seconds**, not 180. A call takes about 40 seconds, so this is the twenty calls one run may make for a day.
 
 ## Consequences
