@@ -216,3 +216,50 @@ def test_old_days_drop_their_marks_and_stay_closed(night: Night) -> None:
 
     assert "read" not in stored
     assert consolidation.pending_days(night.root, night.state, NEXT) == []
+
+
+def test_a_long_block_said_again_is_sent_once(night: Night) -> None:
+    order = "Follow the plan of the cycle. " * 20
+    night.record(DAY, "a", [order, "first answer", order, "second answer", "yes", "yes"])
+    night.record(DAY, "b", [order, "third answer"])
+
+    text = "\n".join(night.run())
+
+    assert text.count(order.strip()) == 1
+    assert all(f"{word} answer" in text for word in ("first", "second", "third"))
+    assert text.count("yes") == 2
+    assert night.run() == []
+
+
+def test_a_repeat_does_not_change_what_a_failed_batch_asks(night: Night) -> None:
+    turns = _turns("long", 110)
+    night.record(DAY, "long", [*turns, turns[0], "the last word"])
+    night.replies = ["[]", "[]", "not json"]
+    first = night.run()
+
+    second = night.run()
+
+    assert second == [first[2]]
+    assert "the last word" in second[0]
+
+
+def test_the_newest_pending_day_goes_first(night: Night, monkeypatch: pytest.MonkeyPatch) -> None:
+    night.record(DAY, "s", ["one"])
+    night.record(NEXT, "t", ["two"])
+    monkeypatch.setattr(consolidation, "_safe_state", lambda: night.state)
+    args = consolidation.parse_args(["--all-pending", "--vault", str(night.root)])
+
+    assert consolidation._selected_days(args) == [NEXT, DAY]
+
+
+def test_every_lesson_of_a_dense_prompt_is_kept(night: Night) -> None:
+    night.record(DAY, "s", [f"fact number {index}." for index in range(16)])
+    items = [
+        {"kind": "lesson", "text": f"Fact {index}.", "quote": f"fact number {index}."}
+        for index in range(16)
+    ]
+    night.replies = [json.dumps(items)]
+
+    night.run()
+
+    assert [len(block) for block in night.blocks] == [16]
