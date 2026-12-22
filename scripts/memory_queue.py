@@ -7183,10 +7183,16 @@ class _QueueV3CandidateReader:
         ]
 
     def count_eligible(self, *, max_attempts: int = DEFAULTS.queue_max_attempts) -> int:
+        """Ready work `claim` can take. A capture's task is the capture worker's:
+        counted here, it failed a nightly pass that had nothing left to do."""
         with closing(self._connect()) as database:
             row = database.execute(
                 """SELECT COUNT(*) FROM tasks
-                   WHERE state='ready' AND attempts < ? AND available_at <= ?""",
+                   WHERE state='ready' AND attempts < ? AND available_at <= ?
+                     AND NOT EXISTS (
+                         SELECT 1 FROM capture_task_links link
+                         WHERE link.task_id=tasks.id
+                     )""",
                 (max_attempts, _timestamp(_utc_now())),
             ).fetchone()
         return int(row[0])

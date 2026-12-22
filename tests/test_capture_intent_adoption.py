@@ -384,3 +384,14 @@ def test_the_reader_refuses_a_meaningless_limit(tmp_path: Path) -> None:
     queue = _queue(tmp_path)
     with pytest.raises(ValueError, match="positive integer"):
         queue.ready_capture_intents_without_task(0)
+
+
+def test_the_adoption_pass_wakes_the_capture_worker(monkeypatch) -> None:
+    """A task left by a worker that was cut short does not wait for the next capture."""
+    started: list[list[str]] = []
+    monkeypatch.setattr(capture_adoption, "adopt_in_active_vault", lambda *, limit: {})
+    monkeypatch.setattr(capture_adoption, "_report", lambda _result: None)
+    monkeypatch.setattr(capture_adoption, "spawn_detached", started.append)
+
+    assert capture_adoption.main([]) == 0
+    assert [command[-1] for command in started] == ["--capture-worker"]
