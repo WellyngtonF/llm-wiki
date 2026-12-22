@@ -12,7 +12,7 @@ ADR 0008 put one shared MCP server in front of every agent, but only Windows had
 
 ## Consequences
 
-- The LaunchAgent is a persistent process: the one ADR 0008 approved, now on a second platform. It answers MCP calls and nothing else.
+- The LaunchAgent is a persistent process: the one ADR 0008 approved, now on a second platform. It answers MCP calls and, since 2026-12-22, the compile's request for query vectors (ADR 0016), and nothing else.
 - The LaunchAgent is not part of the install ownership transaction (`run/install/`). Like the Windows task, it is installed and removed by its own script (`install_mcp_http_agent.py install|status|uninstall`).
 - Until 2026-12-21 agents read the token from the environment. An app started from the Dock or by T3 Code never saw it, so ADR 0015 hands the token to Claude Code, Codex and Antigravity without the environment. The profile block now serves terminal tools.
 - Linux has no equivalent yet; `--shared-mcp` refuses on Linux.

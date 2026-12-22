@@ -2121,6 +2121,7 @@ class _SimilarNoteSearch:
     def reset(self) -> None:
         self._root = ROOT
         self._ranked: dict[str, tuple[str, ...]] = {}
+        self._encoder: object | None = None
         self.unavailable: str | None = None
 
     def ranked(self, query: str) -> tuple[str, ...]:
@@ -2130,7 +2131,8 @@ class _SimilarNoteSearch:
             return ()
         if query not in self._ranked:
             try:
-                self._ranked[query] = _searched_note_paths(query)
+                self._encoder = self._encoder or _query_encoder()
+                self._ranked[query] = _searched_note_paths(query, self._encoder)
             except _NoVectors as reason:
                 return self._give_up(str(reason))
             except Exception as error:  # noqa: BLE001 - retrieval only enriches the prompt
@@ -2150,7 +2152,13 @@ class _SimilarNoteSearch:
 SIMILAR_NOTE_SEARCH = _SimilarNoteSearch()
 
 
-def _searched_note_paths(query: str) -> tuple[str, ...]:
+def _query_encoder():
+    import search_memory
+
+    return search_memory.shared_query_encoder()
+
+
+def _searched_note_paths(query: str, encoder: object) -> tuple[str, ...]:
     """Note paths by likeness to the query; lexical rank alone is not likeness."""
     import search_memory
 
@@ -2166,6 +2174,9 @@ def _searched_note_paths(query: str) -> tuple[str, ...]:
         rerank=False,
         source_tool="compile_memory",
         emit_telemetry=False,
+        generation_embedder=encoder,
+        generation_model_id=search_memory.EMBEDDING_MODEL,
+        generation_model_revision=search_memory.EMBEDDING_MODEL_REVISION,
         trace_sink=trace,
     )
     if "dense" not in (trace.get("signals_used") or ()):

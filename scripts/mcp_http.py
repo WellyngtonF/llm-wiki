@@ -75,6 +75,7 @@ from mcp_endpoint import (  # noqa: E402
     DEFAULT_HOST,
     DEFAULT_PORT,
     MCP_ENDPOINT_PATH,
+    QUERY_VECTORS_PATH,
     SHUTDOWN_PATH,
 )
 
@@ -373,6 +374,74 @@ def _shutdown_route(on_shutdown):
     return Route(SHUTDOWN_PATH, shutdown, methods=["POST"])
 
 
+def _asked_texts(raw: bytes) -> list[str] | None:
+    """The questions of a well-formed request for the model this server holds."""
+    import search_memory
+
+    try:
+        asked = json.loads(raw)
+    except ValueError:
+        return None
+    if not isinstance(asked, dict):
+        return None
+    if (asked.get("model"), asked.get("revision")) != (
+        search_memory.EMBEDDING_MODEL,
+        search_memory.EMBEDDING_MODEL_REVISION,
+    ):
+        return None
+    texts = asked.get("texts")
+    if not isinstance(texts, list) or not 1 <= len(texts) <= mcp_endpoint.MAX_QUERY_TEXTS:
+        return None
+    return texts if all(isinstance(text, str) for text in texts) else None
+
+
+async def _bounded_body(request) -> bytes | None:
+    body = b""
+    async for chunk in request.stream():
+        body += chunk
+        if len(body) > mcp_endpoint.MAX_QUERY_VECTORS_BODY_BYTES:
+            return None
+    return body
+
+
+async def _encoded(texts: list[str]) -> list[list[float]]:
+    """The vectors, or nothing when no worker or no model can give them in time."""
+    import search_memory
+
+    try:
+        return await mcp_server._run_bounded(
+            search_memory.encode_queries,
+            texts,
+            deadline=time.monotonic() + mcp_endpoint.QUERY_VECTORS_SECONDS,
+        )
+    except TimeoutError:  # a busy pool is one too
+        return []
+
+
+def _query_vectors_route():
+    """`POST /query-vectors`: the resident encoder, for the vault's own compile.
+
+    Behind the same guard and in the same worker slots as every tool call. It
+    reads nothing from the vault and writes nothing. ADR 0016.
+    """
+    from starlette.responses import JSONResponse, PlainTextResponse
+    from starlette.routing import Route
+
+    async def query_vectors(request):
+        body = await _bounded_body(request)
+        if body is None:
+            return PlainTextResponse("request too large\n", status_code=413)
+        texts = _asked_texts(body)
+        if texts is None:
+            return PlainTextResponse("not a request this server can answer\n", status_code=400)
+        vectors = await _encoded(texts)
+        if not vectors:
+            return PlainTextResponse("no vectors now\n", status_code=503)
+        return JSONResponse({"vectors": vectors})
+
+    return Route(QUERY_VECTORS_PATH, query_vectors, methods=["POST"])
+
+
 def _mounted_app(manager, on_shutdown=None):
     from starlette.applications import Starlette
     from starlette.routing import Route
@@ -387,7 +456,8 @@ def _mounted_app(manager, on_shutdown=None):
             MCP_ENDPOINT_PATH,
             _StreamableEndpoint(manager),
             methods=["GET", "POST", "DELETE"],
-        )
+        ),
+        _query_vectors_route(),
     ]
     if on_shutdown is not None:
         routes.append(_shutdown_route(on_shutdown))
@@ -629,6 +699,7 @@ def serve(
     ensure: bool = False,
 ) -> int:
     """Serve the shared surface until interrupted or asked to stop."""
+    import search_memory
     import uvicorn
 
     _require_mcp_available()
@@ -644,6 +715,7 @@ def serve(
     def stop() -> None:
         running["server"].should_exit = True
 
+    search_memory.keep_encoder_on_cpu()
     app = build_app(token=token, host=host, port=port, on_shutdown=stop)
     _announce(host, port, path)
     try:

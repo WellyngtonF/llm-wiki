@@ -45,7 +45,7 @@ llm-wiki/                          ← vault root (= $LLM_WIKI_ROOT)
 │   ├── reflection.py                v4.0: A-MEM page consolidation
 │   ├── mcp_server.py                v4.0: MCP server (13 task-shaped tools, stdio)
 │   ├── mcp_stdio.py                 stdio transport on private fds; the loop starts no thread
-│   ├── mcp_http.py                  one shared MCP server over loopback HTTP (ADR 0008)
+│   ├── mcp_http.py                  one shared MCP server over loopback HTTP (ADR 0008, 0016)
 │   ├── mcp_endpoint.py              where the shared server listens; stop and restart it
 │   ├── install_mcp_http_agent.py    macOS LaunchAgent for the shared server (ADR 0013)
 │   ├── integration_adapter.py       v4.x: thin native lifecycle adapter

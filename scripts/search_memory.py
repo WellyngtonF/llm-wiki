@@ -231,6 +231,25 @@ def _have_sentence_transformers() -> bool:
         return False
 
 
+# On Apple silicon the encoder loads on Metal, whose driver keeps about 1.1 GB
+# beside the 0.5 GB the process needs, and nothing gives it back. A server only
+# encodes questions, so it trades that memory for tens of milliseconds on a long
+# one. Bulk passage encoding keeps the GPU. ADR 0016.
+_encoder_on_cpu = False
+
+
+def keep_encoder_on_cpu() -> None:
+    """Called by a resident server before its encoder loads."""
+    global _encoder_on_cpu
+    _encoder_on_cpu = True
+
+
+def _encoder_device() -> dict[str, str]:
+    if _encoder_on_cpu and sys.platform == "darwin":
+        return {"device": "cpu"}
+    return {}
+
+
 def _get_embedder():
     """Lazily load the embedding model. Returns None if unavailable.
 
@@ -260,6 +279,7 @@ def _get_embedder():
             revision=EMBEDDING_MODEL_REVISION,
             local_files_only=True,
             trust_remote_code=False,
+            **_encoder_device(),
         )
     except Exception as exc:  # noqa: BLE001 - no dense signal is not an error
         _note_embedder_unavailable(
@@ -987,6 +1007,37 @@ def _lazy_generation_query_encoder():
         if loaded is None:
             return []
         return _generation_embedder(loaded, is_query=True)(texts)
+
+    return encode
+
+
+def encode_queries(texts: Sequence[str]) -> list[list[float]]:
+    """Query vectors from this process's own model; empty when it is unavailable."""
+    return _lazy_generation_query_encoder()(texts)
+
+
+def shared_query_encoder():
+    """Encode a question on the shared MCP server, or here when it cannot answer.
+
+    Loading the model costs a short-lived process 3-4 s of CPU and about 1 GB for
+    a few questions, and the server already holds the same weights. One refusal
+    settles it for this encoder: the next question loads the model here. ADR 0016.
+    """
+    import mcp_endpoint
+
+    local = _lazy_generation_query_encoder()
+    asking = True
+
+    def encode(texts) -> list[list[float]]:
+        nonlocal asking
+        if asking:
+            vectors = mcp_endpoint.request_query_vectors(
+                list(texts), EMBEDDING_MODEL, EMBEDDING_MODEL_REVISION
+            )
+            if vectors is not None:
+                return vectors
+            asking = False
+        return local(texts)
 
     return encode
 
