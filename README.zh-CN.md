@@ -241,7 +241,7 @@ LLM Wiki 在安装时检测已安装的智能体，并说明集成是自动完�
 |--------|------|----------|----------|
 | **OpenCode** | 配置验证成功后自动 | MCP + 轻量 JS lifecycle 插件 | MCP 提供读取/操作；插件将事件转发到 `integration_adapter.py` |
 | **Codex CLI** | 配置验证成功后自动；在 `/hooks` 中审核信任 | MCP + 官方 lifecycle 钩子 | MCP 提供读取/操作；钩子转发 lifecycle 事件 |
-| **Claude Code** | settings 合并并验证成功后自动 | MCP + 轻量 settings.json 钩子 | MCP 提供读取/操作；五个钩子转发 lifecycle 事件 |
+| **Claude Code** | settings 合并并验证成功后自动（`~/.claude` 以及 T3 Code 的每个 Claude 配置目录） | MCP + 轻量 settings.json 钩子 | MCP 提供读取/操作；五个钩子转发 lifecycle 事件（ADR 0024） |
 | **Antigravity** | 配置验证成功后自动（standalone 与 T3 Code） | MCP + lifecycle 钩子 | MCP 提供读取/操作；三个钩子转发 lifecycle 事件（ADR 0010） |
 | **Obsidian** | 仅 viewer | 可选 Markdown viewer | 直接打开 vault；不要求 Obsidian UI 或 ingestion 功能 |
 

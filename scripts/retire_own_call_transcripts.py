@@ -32,8 +32,12 @@ MAX_TRANSCRIPTS_PER_PASS = 2000
 
 
 def projects_directory() -> Path:
-    config = os.environ.get("CLAUDE_CONFIG_DIR")
-    base = Path(config) if config else Path.home() / ".claude"
+    """Where a memory call's transcript goes: never a second profile (ADR 0024)."""
+    from host_transcripts import is_claude_profile
+
+    config = os.environ.get("CLAUDE_CONFIG_DIR", "")
+    own = config and not is_claude_profile(config, Path.home())
+    base = Path(config) if own else Path.home() / ".claude"
     return base / "projects"
 
 

@@ -4548,11 +4548,22 @@ MAX_REGISTRATION_BYTES = 64 * 1024 * 1024
 
 
 def _agent_registrations(home: Path) -> list[tuple[str, Path, str, str]]:
+    from host_transcripts import claude_profiles
     from installer_config import GLOBAL_CONFIG_NAMES
 
     opencode = _opencode_plugin_destination(home).parent.parent
+    remove = "claude mcp remove --scope user llm-wiki"
     return [
-        ("claude", home / ".claude.json", '"llm-wiki"', "claude mcp remove --scope user llm-wiki"),
+        ("claude", home / ".claude.json", '"llm-wiki"', remove),
+        *(
+            (
+                "claude",
+                profile / ".claude.json",
+                '"llm-wiki"',
+                f"CLAUDE_CONFIG_DIR={shlex.quote(str(profile))} {remove}",
+            )
+            for profile in claude_profiles(home)
+        ),
         (
             "codex",
             home / ".codex" / "config.toml",
@@ -4841,6 +4852,35 @@ def _antigravity_hook_resources(
     ]
 
 
+def _claude_profile_resources(
+    root: Path,
+    state_root: Path | None,
+    profiles: Sequence[Path],
+    metadata: Mapping[str, Mapping[str, object]],
+) -> list[ManagedResource]:
+    """The same settings fragment as `~/.claude`, once per extra profile (ADR 0024)."""
+    if not profiles:
+        return []
+    from integration_hook_config import (
+        claude_profile_id,
+        claude_settings_resource,
+        claude_settings_template,
+    )
+
+    template = claude_settings_template(root)
+    return [
+        claude_settings_resource(
+            profile / "settings.json",
+            template,
+            root,
+            state_root or root,
+            config_existed=_recorded_config_existed(metadata, claude_profile_id(profile)),
+            resource_id=claude_profile_id(profile),
+        )
+        for profile in profiles
+    ]
+
+
 def _selected_ide_hook_resources(
     root: Path,
     home: Path,
@@ -4852,6 +4892,7 @@ def _selected_ide_hook_resources(
     state_root: Path | None = None,
     metadata: Mapping[str, Mapping[str, object]] | None = None,
     uv_path: Path = Path("uv"),
+    claude_profiles: Sequence[Path] = (),
 ) -> list[ManagedResource]:
     wanted = {
         "cursor-user-hooks": retired_cursor_hooks,
@@ -4862,6 +4903,7 @@ def _selected_ide_hook_resources(
     factories = _ide_hook_factories(root, home, state_root, metadata or {})
     return [
         *(factories[key]() for key, selected in wanted.items() if selected),
+        *_claude_profile_resources(root, state_root, claude_profiles, metadata or {}),
         *_antigravity_hook_resources(root, home, uv_path, antigravity_hooks, metadata or {}),
     ]
 
@@ -4953,6 +4995,7 @@ def build_install_resources(
     antigravity_hooks: Sequence[str] = (),
     opencode_plugin: bool = False,
     claude_settings: bool = False,
+    claude_profiles: Sequence[Path] = (),
     codex_hooks: bool = False,
     obsidian_snippet: bool = False,
     ownership_metadata: Mapping[str, Mapping[str, object]] | None = None,
@@ -4979,6 +5022,7 @@ def build_install_resources(
             state_root,
             metadata,
             uv_path,
+            claude_profiles,
         ),
         *([obsidian_snippet_resource(root)] if obsidian_snippet else []),
     ]
@@ -5006,6 +5050,30 @@ def _requested_antigravity_ids(args: argparse.Namespace) -> tuple[str, ...]:
     return antigravity_hooks_ids(args.home.resolve())
 
 
+def _requested_claude_profiles(args: argparse.Namespace) -> list[Path]:
+    if not args.claude_settings:
+        return []
+    from host_transcripts import claude_profiles
+
+    return claude_profiles(args.home.resolve())
+
+
+def _recorded_claude_profiles(record: Mapping[str, object]) -> list[Path]:
+    """The profiles a record wrote to, by locator: T3 Code may have dropped one since."""
+    from integration_hook_config import CLAUDE_PROFILE_ID_PREFIX, claude_profile_id
+
+    found = []
+    for resource in _transaction_resources(record):
+        resource_id = str(resource.get("id"))
+        if not resource_id.startswith(CLAUDE_PROFILE_ID_PREFIX):
+            continue
+        profile = Path(str(resource.get("locator"))).parent
+        if claude_profile_id(profile) != resource_id:
+            raise InstallControlError("install_state_schema_invalid")
+        found.append(profile)
+    return found
+
+
 def _requested_resources(args: argparse.Namespace, backend: str) -> list[ManagedResource]:
     return build_install_resources(
         backend=backend,
@@ -5017,6 +5085,7 @@ def _requested_resources(args: argparse.Namespace, backend: str) -> list[Managed
         powershell_path=args.powershell_path,
         opencode_plugin=args.opencode_plugin,
         claude_settings=args.claude_settings,
+        claude_profiles=_requested_claude_profiles(args),
         codex_hooks=args.codex_hooks,
         antigravity_hooks=_requested_antigravity_ids(args),
         obsidian_snippet=_obsidian_config_exists(args.root.resolve()),
@@ -5164,6 +5233,7 @@ def _resources_from_record(
         antigravity_hooks=_antigravity_ids(identifiers),
         opencode_plugin="opencode-plugin" in identifiers,
         claude_settings="claude-user-settings" in identifiers,
+        claude_profiles=_recorded_claude_profiles(record),
         codex_hooks="codex-user-hooks" in identifiers,
         obsidian_snippet="obsidian-snippet" in identifiers,
         ownership_metadata=_record_metadata(record),

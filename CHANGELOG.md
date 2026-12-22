@@ -8,6 +8,12 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- **Every Claude profile T3 Code runs is wired like `~/.claude`** (ADR 0024). A second
+  account has its own configuration directory, and nothing knew of it: its sessions left
+  no record and its agents had no memory. The installers now give each one the hooks and
+  the MCP entry, doctor checks both, and an uninstall takes the hooks back. The memory's
+  own model calls stay on the default profile's account.
+
 - **The `apple` extra: the shared server on an Apple-silicon Mac without PyTorch**
   (ADR 0018). It runs the same two models through MLX. Side by side on one vault, the
   server holds 0.6 GB while searches arrive instead of 1.5 GB, and 0.2 GB when idle
@@ -98,6 +104,12 @@ Versioning follows [Semantic Versioning](https://semver.org/).
   (ADR 0014), so the hooks read the whole ledger less often.
 
 ### Fixed
+
+- **The importer of past transcripts keeps the whole conversation**
+  (`backfill_sessions.py`, ADR 0024). It stopped at the first 8 MB of a transcript; it now
+  reads all of it, and a conversation longer than one record becomes several. A subagent's
+  transcript no longer takes its parent's record, a record names its registered project,
+  and a moved Claude directory is no longer labelled Codex.
 
 - **Hooks that write at the same moment no longer lose each other's record.** An append
   took the write gate once to read the daily log and again to write it. Another hook could

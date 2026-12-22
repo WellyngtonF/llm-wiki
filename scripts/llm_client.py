@@ -1461,8 +1461,16 @@ def provider_environment() -> dict[str, str]:
     events while it is set, so a CLI whose machine-managed settings register our
     hooks does not capture the memory call as a session. See
     `docs/research/2026-09-17-the-six-capture-corrections-the-first-round-left.md`.
+
+    A hook inherits the `CLAUDE_CONFIG_DIR` of the session that fired it. When that
+    names a second Claude profile it is dropped, so the memory's own calls always
+    spend the default profile's account (ADR 0024).
     """
+    from host_transcripts import is_claude_profile
+
     environment = os.environ.copy()
+    if is_claude_profile(environment.get("CLAUDE_CONFIG_DIR", ""), Path.home()):
+        del environment["CLAUDE_CONFIG_DIR"]
     environment["CLAUDE_INVOKED_BY"] = environment.get(
         "CLAUDE_INVOKED_BY", "memory-automation"
     )

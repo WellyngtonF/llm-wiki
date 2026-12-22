@@ -5993,7 +5993,38 @@ def _integration_host_result(
         return _codex_host_result(root, home, deadline)
     if name == "antigravity":
         return _antigravity_host_result(root, home)
+    if name == "claude":
+        return _claude_host_result(root, home, _required_host_config(config))
     return _generic_host_result(*_required_host_config(config))
+
+
+def _claude_profile_ready(root: Path, profile: Path, markers: tuple[str, ...]) -> bool:
+    from claude_profile_install import mcp_state
+
+    hooked = _contains_markers(profile / "settings.json", markers)
+    return hooked and mcp_state(profile, root) == "current"
+
+
+def _claude_host_result(
+    root: Path, home: Path, config: tuple[Path, list[tuple[Path, tuple[str, ...]]]]
+) -> dict[str, object]:
+    """`~/.claude`, then every extra profile, which needs hooks and MCP (ADR 0024)."""
+    from host_transcripts import claude_profiles
+
+    result = _generic_host_result(*config)
+    markers = config[1][0][1]
+    missing = [
+        str(path)
+        for path in claude_profiles(home)
+        if not _claude_profile_ready(root, path, markers)
+    ]
+    if not missing or result["status"] == "degraded":
+        return result
+    return {
+        "status": "degraded",
+        "message": f"{len(missing)} Claude profile(s) lack LLM-Wiki hooks or MCP.",
+        "installations": missing,
+    }
 
 
 def _antigravity_installation_ready(root: Path, gemini: Path) -> bool:
