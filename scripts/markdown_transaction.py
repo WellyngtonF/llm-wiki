@@ -1824,6 +1824,10 @@ class PreconditionChangedError(ValueError):
     """A target changed between the caller's read and its prepare."""
 
 
+class TargetChangedWhileReadError(ValueError):
+    """A target's bytes moved under the read, so what was read proves nothing."""
+
+
 class TransactionImageError(RuntimeError):
     """A staged plan or after-image is not the one that was prepared."""
 
@@ -2288,6 +2292,31 @@ def _compressed_image(content: bytes) -> bytes:
     return lzma.compress(content, preset=IMAGE_COMPRESSION_PRESET)
 
 
+# Each added stream costs some 100 bytes more than the same line inside one
+# stream, so an image is compressed whole again once it holds this many.
+_MOST_IMAGE_STREAMS = 16
+
+
+def _following_image(
+    before: bytes | None, before_image: bytes | None, content: bytes | None
+) -> bytes | None:
+    """The image of `content`, which for an append is `before`'s plus one stream.
+
+    An `.xz` file may hold several streams one after the other and inflates to
+    all of them, so only the appended bytes need compressing.
+    """
+    if content is None:
+        return None
+    if (
+        not before
+        or not before_image
+        or not content.startswith(before)
+        or before_image.count(_LZMA_MAGIC) >= _MOST_IMAGE_STREAMS
+    ):
+        return _compressed_image(content)
+    return before_image + _compressed_image(content[len(before) :])
+
+
 class _InflatedImages:
     """The last few images inflated, found by their whole compressed bytes.
 
@@ -2308,11 +2337,31 @@ class _InflatedImages:
             if content is not None:
                 self._images.move_to_end(raw)
                 return content
-        import lzma
+        content = self._inflated_after_a_held_one(raw)
+        if content is None:
+            import lzma
 
-        content = lzma.decompress(raw)
+            content = lzma.decompress(raw)
         self._keep(raw, content)
         return content
+
+    def _inflated_after_a_held_one(self, raw: bytes) -> bytes | None:
+        """What `raw` holds, when it is an image held here plus more streams."""
+        import lzma
+
+        with self._lock:
+            held = max(
+                (image for image in self._images if raw.startswith(image)),
+                key=len,
+                default=None,
+            )
+            if held is None:
+                return None
+            content = self._images[held]
+        try:
+            return content + lzma.decompress(raw[len(held) :])
+        except (lzma.LZMAError, EOFError):
+            return None
 
     def _keep(self, raw: bytes, content: bytes) -> None:
         with self._lock:
@@ -2350,13 +2399,18 @@ def staged_image_content(raw: bytes, max_bytes: int) -> bytes:
         return raw
     import lzma
 
-    decompressor = lzma.LZMADecompressor()
-    try:
-        content = decompressor.decompress(raw, max_length=max_bytes + 1)
-    except lzma.LZMAError as exc:
-        raise ValueError("staged image is not a valid compressed image") from exc
-    if len(content) > max_bytes or not decompressor.eof:
-        raise ValueError("staged image exceeds its bound")
+    content = b""
+    while raw:
+        decompressor = lzma.LZMADecompressor()
+        try:
+            content += decompressor.decompress(
+                raw, max_length=max_bytes + 1 - len(content)
+            )
+        except lzma.LZMAError as exc:
+            raise ValueError("staged image is not a valid compressed image") from exc
+        if len(content) > max_bytes or not decompressor.eof:
+            raise ValueError("staged image exceeds its bound")
+        raw = decompressor.unused_data
     return content
 
 
@@ -3402,7 +3456,7 @@ def _require_read_size(
     content: bytes, after: os.stat_result, target: Path, max_bytes: int | None
 ) -> None:
     if len(content) != after.st_size:
-        raise ValueError(f"transaction target changed while reading: {target}")
+        raise TargetChangedWhileReadError(f"transaction target changed while reading: {target}")
     if max_bytes is not None and len(content) > max_bytes:
         raise ValueError(f"transaction target exceeds {max_bytes} bytes: {target}")
 
@@ -3545,14 +3599,21 @@ def _recover_initial_contention(
     cancelled: Callable[[], bool] | None = None,
 ) -> None:
     deadline = min(deadline, time.monotonic() + _WRITER_WAIT_SECONDS)
+    _retry_transient_contention(
+        lambda: coordinator.recover(
+            writer_wait_seconds=max(0.0, deadline - time.monotonic()),
+            deadline=deadline,
+            cancelled=cancelled,
+        ),
+        deadline,
+    )
+
+
+def _retry_transient_contention(action: Callable[[], object], deadline: float) -> None:
     attempt = 0
     while True:
         try:
-            coordinator.recover(
-                writer_wait_seconds=max(0.0, deadline - time.monotonic()),
-                deadline=deadline,
-                cancelled=cancelled,
-            )
+            action()
             return
         except (OSError, sqlite3.Error) as exc:
             if not _is_transient_writer_contention(exc):
@@ -4104,7 +4165,7 @@ def _capture_append_before(
                 return coordinator._read_bounded_target(
                     coordinator._target(relative), MAX_KNOWLEDGE_TARGET_BYTES
                 )
-        except TimeoutError:
+        except (TimeoutError, TargetChangedWhileReadError):
             continue
     raise TimeoutError("timed out capturing the knowledge append target")
 
@@ -4225,7 +4286,7 @@ def _settle_append_candidate(
     except TransactionStateError:
         # The candidate settled somewhere else; this id is spent, the next writes.
         return "advance"
-    except TimeoutError:
+    except (TimeoutError, TargetChangedWhileReadError):
         return "retry"
     return _classify_settled_append(coordinator, record, relative, block)
 
@@ -4249,7 +4310,7 @@ def _append_value_failure(
             deadline=deadline,
             cancelled=cancelled,
         )
-    if isinstance(error, PreconditionChangedError):
+    if isinstance(error, (PreconditionChangedError, TargetChangedWhileReadError)):
         return "retry"
     raise error
 
@@ -4474,17 +4535,40 @@ def append_knowledge(
     )
     coordinator = _default_coordinator()
     relative = _relative_target(coordinator, append_path)
-    _recover_initial_contention(
-        coordinator, deadline=deadline, cancelled=cancelled
-    )
-    return _append_until_committed(
-        coordinator,
-        operation_id,
-        relative,
-        block,
-        deadline=deadline,
-        cancelled=cancelled,
-    )
+    with _append_gate(coordinator, deadline):
+        _recover_initial_contention(
+            coordinator, deadline=deadline, cancelled=cancelled
+        )
+        return _append_until_committed(
+            coordinator,
+            operation_id,
+            relative,
+            block,
+            deadline=deadline,
+            cancelled=cancelled,
+        )
+
+
+@contextlib.contextmanager
+def _append_gate(coordinator: MarkdownCoordinator, deadline: float) -> Iterator[None]:
+    """One writer gate over the read, the prepare and the apply of an append.
+
+    Taken separately for each, the gate was free between the read and the apply:
+    another hook could write there, and the append lost its compare-and-swap and
+    started over with whatever was left of its deadline. See
+    `docs/research/2026-12-22-an-append-holds-one-gate.md`.
+    """
+    deadline = min(deadline, time.monotonic() + _WRITER_WAIT_SECONDS)
+    with contextlib.ExitStack() as held:
+        _retry_transient_contention(
+            lambda: held.enter_context(
+                coordinator.writer_gate(
+                    wait_seconds=max(0.0, deadline - time.monotonic())
+                )
+            ),
+            deadline,
+        )
+        yield
 
 
 def _capture_append_context_matches(
@@ -5806,13 +5890,18 @@ class MarkdownCoordinator:
         _require_capture_matches_kind(change, before)
         before_hash = _content_hash(before)
         _require_change_precondition(change, before_hash, persisted_preconditions)
+        before_image = self._last_written_image(change.path, before, before_hash)
+        if before_image is None and before is not None:
+            before_image = _compressed_image(before)
         before_description = self._stage_state(
-            roots.before,
-            position,
-            before,
-            self._last_written_image(change.path, before, before_hash),
+            roots.before, position, before, before_image
         )
-        after_description = self._stage_state(roots.after, position, change.content)
+        after_description = self._stage_state(
+            roots.after,
+            position,
+            change.content,
+            _following_image(before, before_image, change.content),
+        )
         return _StagedOperation(
             MarkdownOperation(
                 change.kind, change.path, before_hash, _content_hash(change.content)
@@ -8503,12 +8592,13 @@ class MarkdownCoordinator:
         return raw if _is_image_of(raw, content) else None
 
     def _stage_state(
-        self, root: Path, position: int, content: bytes | None, image: bytes | None = None
+        self, root: Path, position: int, content: bytes | None, image: bytes | None
     ) -> object:
         if content is None:
             return ABSENT
+        assert image is not None
         name = f"{position:06d}.bin"
-        self._write_new_file(root / name, image or _compressed_image(content))
+        self._write_new_file(root / name, image)
         return {"sha256": sha256_bytes(content), "artifact": f"{root.name}/{name}"}
 
     def _verify_plan_artifacts(self, plan: Mapping[str, object], artifact_root: Path) -> None:
@@ -8648,12 +8738,12 @@ class MarkdownCoordinator:
     ) -> tuple[bytes, os.stat_result]:
         opened = os.fstat(descriptor)
         if not self._same_capture_identity(before, opened):
-            raise ValueError(f"transaction target changed before open: {target}")
+            raise TargetChangedWhileReadError(f"transaction target changed before open: {target}")
         self._validate_capture_metadata(opened, target, max_bytes)
         content = _descriptor_bytes(descriptor, max_bytes)
         after = os.fstat(descriptor)
         if not self._same_capture_snapshot(opened, after):
-            raise ValueError(f"transaction target changed while reading: {target}")
+            raise TargetChangedWhileReadError(f"transaction target changed while reading: {target}")
         _require_read_size(content, after, target, max_bytes)
         return content, after
 
@@ -8806,27 +8896,27 @@ class MarkdownCoordinator:
         self, after: os.stat_result, current: os.stat_result | None, label: object
     ) -> None:
         if current is None or not self._same_capture_snapshot(after, current):
-            raise ValueError(f"transaction target changed while reading: {label}")
+            raise TargetChangedWhileReadError(f"transaction target changed while reading: {label}")
 
     def _require_unchanged_hash(
         self, after: os.stat_result, current: os.stat_result | None, label: object
     ) -> None:
         if current is None or not self._same_capture_snapshot(after, current):
-            raise ValueError(f"transaction target changed while hashing: {label}")
+            raise TargetChangedWhileReadError(f"transaction target changed while hashing: {label}")
 
     def _hash_stable_descriptor(
         self, descriptor: int, before: os.stat_result, target: Path
     ) -> tuple[str, os.stat_result]:
         opened = os.fstat(descriptor)
         if not self._same_capture_identity(before, opened):
-            raise ValueError(f"transaction target changed before hash: {target}")
+            raise TargetChangedWhileReadError(f"transaction target changed before hash: {target}")
         self._validate_capture_metadata(
             opened, target, MAX_KNOWLEDGE_TARGET_BYTES
         )
         digest, total = _bounded_digest(descriptor, target)
         after = os.fstat(descriptor)
         if not self._same_capture_snapshot(opened, after) or total != after.st_size:
-            raise ValueError(f"transaction target changed while hashing: {target}")
+            raise TargetChangedWhileReadError(f"transaction target changed while hashing: {target}")
         return digest, after
 
     def _hash_operation_target(

@@ -96,3 +96,25 @@ def test_without_the_agent_the_start_falls_back_to_a_detached_server(monkeypatch
 
     assert mcp_endpoint.start_server() == "detached"
     assert len(spawned) == 1
+
+
+def test_a_job_still_leaving_is_waited_for_before_it_is_loaded_again(monkeypatch, tmp_path):
+    answers = iter([5, 5, 0])
+    monkeypatch.setattr(agent.time, "sleep", lambda _seconds: None)
+    monkeypatch.setattr(
+        agent, "_launchctl", lambda *command: subprocess.CompletedProcess(command, next(answers), "", "")
+    )
+
+    assert agent._bootstrap("gui/501", tmp_path / "job.plist").returncode == 0
+
+
+def test_a_job_launchd_refuses_for_another_reason_is_reported_at_once(monkeypatch, tmp_path):
+    calls = []
+    monkeypatch.setattr(
+        agent,
+        "_launchctl",
+        lambda *command: calls.append(command) or subprocess.CompletedProcess(command, 78, "", "bad"),
+    )
+
+    assert agent._bootstrap("gui/501", tmp_path / "job.plist").returncode == 78
+    assert len(calls) == 1
