@@ -265,8 +265,10 @@ def _queue_step() -> _Step:
 
 # The consolidation starts no new batch after this; one batch (a model call and its
 # write) fits in the margin before the step's kill. See
-# `docs/research/2026-09-14-every-budget-inside-its-step.md`.
-EPISODE_BUDGET_SECONDS = 180
+# `docs/research/2026-09-14-every-budget-inside-its-step.md`. A call takes about 40 s,
+# so this is one run's share of twenty: records are read whole (ADR 0026), and the
+# 180 s that were enough for their two ends would leave a busy day for several nights.
+EPISODE_BUDGET_SECONDS = 900
 
 
 def provider_margin_seconds() -> int:

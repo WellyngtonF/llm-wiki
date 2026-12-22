@@ -15,11 +15,12 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT / "scripts") not in sys.path:
     sys.path.insert(0, str(ROOT / "scripts"))
 
+import consolidation_plan  # noqa: E402
 import episode_consolidation as consolidation  # noqa: E402
 
 DAY = "2026-08-23"
 RECORD = "---\ntype: raw-source\n---\n\n# Session {name}\n\n**assistant:** it works\n"
-ONE_RUN = consolidation.MAX_RECORDS * consolidation.MAX_BATCHES_PER_RUN
+ONE_RUN = consolidation_plan.MAX_RECORDS * consolidation.MAX_BATCHES_PER_RUN
 
 
 def _vault(tmp_path: Path, count: int) -> Path:
@@ -43,7 +44,7 @@ def test_a_day_larger_than_one_run_keeps_all_of_its_records(tmp_path: Path) -> N
 def test_one_run_attempts_no_more_than_its_share_and_the_day_stays_pending(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    vault = _vault(tmp_path, ONE_RUN + consolidation.MAX_RECORDS * 2)
+    vault = _vault(tmp_path, ONE_RUN + consolidation_plan.MAX_RECORDS * 2)
     calls: list[str] = []
     monkeypatch.setattr(consolidation, "_save_progress", lambda day, progress: None)
     monkeypatch.setattr(

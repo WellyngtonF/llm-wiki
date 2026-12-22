@@ -36,6 +36,7 @@ from session_evidence import (  # noqa: E402
     evidence_relative_path,
     record_was_cut,
     render_session_document,
+    split_record,
     write_session_evidence,
 )
 
@@ -139,15 +140,10 @@ def transcripts_by_session(roots: tuple[Path, ...], wanted: set[str]) -> dict[st
     return {name: path for name, (_rank, path) in found.items() if _conversation_file(path)}
 
 
-def _body(document: str) -> str:
-    """The conversation in a stored record, without its header and its title."""
-    return document.split("\n# Session ", 1)[-1].split("\n", 1)[-1]
-
-
 def _kept_bodies(vault: Path, names: tuple[str, ...]) -> set[str]:
     directory = vault / SESSION_EVIDENCE_DIR
     kept = [path for name in names for path in directory.glob(f"*/{name}.md")]
-    return {_body(path.read_text(encoding="utf-8", errors="replace")) for path in kept}
+    return {split_record(path.read_text(encoding="utf-8", errors="replace"))[1] for path in kept}
 
 
 def _part_names(session: str, index: int) -> tuple[str, ...]:
@@ -164,7 +160,8 @@ def _missing_parts(vault: Path, record: CutRecord, parts: list[str]) -> dict[str
         paths = tuple(
             Path(evidence_relative_path(record.day, name)).stem for name in names
         )
-        if _body(render_session_document(record.fields, text)) not in _kept_bodies(vault, paths):
+        body = split_record(render_session_document(record.fields, text))[1]
+        if body not in _kept_bodies(vault, paths):
             missing[names[0]] = text
     return missing
 

@@ -727,6 +727,8 @@ or nonzero active state remains fail-closed.
   `raw/` inside the Markdown transaction's allowed roots. A conversation longer than
   one record is also kept in parts, `<session>-part-01.md` and so on, which the nightly
   writes from the host's transcript (`complete_session_records.py`, ADR 0025).
+  The nightly consolidation reads each record whole and stores how far it read
+  (`consolidation_plan.py`, ADR 0026).
 - `knowledge/inbox/` — unprocessed staging. Gitignored.
 - `knowledge/feedback/` — correction candidates (JSON). Gitignored.
 

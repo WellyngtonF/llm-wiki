@@ -30,6 +30,12 @@ Versioning follows [Semantic Versioning](https://semver.org/).
   nightly completes the few that do not, and the records already cut whose transcript
   still exists.
 
+- **The nightly consolidation reads every session whole, and each text once** (ADR 0026).
+  It read about 16,000 characters of each record, its two ends, so the middle of a long
+  session never became a note. A long record is now read in several prompts. A session
+  that goes on, after the evening pass or on the next day, is read from where it stopped.
+  The step may start new calls for 900 seconds instead of 180.
+
 - **The code index, the lint, the hooks and search do the same work for less.** Every
   output was compared with the previous one and is the same.
   - The code index of this repository takes 37 s instead of 229 s. A finished

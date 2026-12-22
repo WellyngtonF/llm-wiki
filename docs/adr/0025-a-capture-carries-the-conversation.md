@@ -16,7 +16,7 @@ A capture is bounded: the evidence in one capture intent may take 900 KiB. The b
 - Between the capture and the nightly, a very long session has only its two ends.
 - A session that grows for several days leaves its last, unfinished part in more than one day.
 - A transcript that Claude Code deleted, 30 days after its last use, cannot complete its record.
-- The consolidation still reads a bounded window of each record. This decision is about what is kept, not about how much of it the model reads.
+- This decision is about what is kept. How much of it the model reads is ADR 0026.
 
 ## Considered Options
 

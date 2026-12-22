@@ -350,6 +350,19 @@ def record_was_cut(document: str) -> bool:
     return CAPTURE_GAP_PHRASE in document or document.endswith(TRUNCATION_NOTE)
 
 
+def split_record(document: str) -> tuple[str, str]:
+    """(header and title, conversation) of a stored record.
+
+    The header names the capture that wrote it, so it changes when the session goes
+    on; the conversation only grows.
+    """
+    before, title, after = document.partition("\n# Session ")
+    if not title:
+        return "", document
+    name, _, body = after.partition("\n")
+    return f"{before}{title}{name}\n", body
+
+
 def _document_from_body(fields: Mapping[str, object], body: str) -> str:
     session = _header_value(fields.get("session") or "unknown session")
     title = f"# Session {session}"

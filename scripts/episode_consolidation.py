@@ -22,27 +22,23 @@ import argparse
 import json
 import re
 import sys
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from consolidation_plan import Piece, Plan, ReadMarks, plan_day, unchanged  # noqa: E402
 from memory_state import ROOT, update_state  # noqa: E402
 from session_evidence import SESSION_EVIDENCE_DIR  # noqa: E402
 
-MAX_RECORDS = 12
 # Twenty calls is a very busy night and still a bounded one. The bound belongs to
 # the run, not to the day: a day with more batches than this stays pending and the
 # next run continues it, skipping the batches its daily log already names. See
 # `docs/research/2026-09-17-a-day-is-consolidated-whole-and-reopened-when-it-grows.md`.
 MAX_BATCHES_PER_RUN = 20
-# One budget for the day, shared between its records, instead of a fixed slice
-# per record: a real session record runs to hundreds of kilobytes, and a 12 000
-# character head showed the model the setup and none of the work — it answered
-# "nothing durable" for a day that plainly had some.
-MAX_PROMPT_CHARS = 200_000
-MIN_RECORD_CHARS = 8_000
-GAP_NOTE = "\n\n… (middle of the session omitted) …\n\n"
+# How long a day keeps the marks of what was read. A session is rarely resumed after
+# that, and then it is read from its start; the marks are read with the whole state.
+READ_MARK_DAYS = 31
 MAX_ITEMS = 8
 MAX_QUOTE_CHARS = 240
 MAX_TEXT_CHARS = 400
@@ -121,48 +117,17 @@ def record_set_digest(vault: Path, day: str) -> str:
     return sha256_bytes(names.encode("utf-8"))
 
 
-def record_batches(paths: list[Path]) -> list[list[Path]]:
-    """One prompt's worth at a time.
-
-    A day used to be truncated to the first twelve records, which was invisible
-    and wrong the moment a day held more: the imported history has a day with 171
-    sessions, and everything past the twelfth was marked consolidated without
-    ever being read. Each batch is one call, and the number of them is bounded.
-    """
-    return [paths[index : index + MAX_RECORDS] for index in range(0, len(paths), MAX_RECORDS)]
-
-
 def _record_text(path: Path) -> str:
-    """The whole record; the prompt decides how much of it fits."""
+    """The whole record: a quote may come from any part of it."""
     try:
         return path.read_text(encoding="utf-8", errors="ignore")
     except OSError:
         return ""
 
 
-def _record_share(count: int) -> int:
-    return max(MIN_RECORD_CHARS, MAX_PROMPT_CHARS // max(count, 1))
-
-
-def _within_share(text: str, share: int) -> str:
-    """Head and tail, not just the head: a session's work is rarely at its start."""
-    if len(text) <= share:
-        return text
-    half = share // 2
-    return text[:half] + GAP_NOTE + text[-half:]
-
-
-def _records_block(paths: list[Path]) -> str:
-    share = _record_share(len(paths))
-    parts = [
-        f"=== session {path.stem} ===\n{_within_share(_record_text(path), share)}"
-        for path in paths
-    ]
-    return "\n\n".join(part for part in parts if part.strip())
-
-
-def build_prompt(day: str, paths: list[Path]) -> str:
-    return CONSOLIDATION_PROMPT.format(day=day, records=_records_block(paths))
+def build_prompt(day: str, batch: list[Piece]) -> str:
+    records = "\n\n".join(piece.rendered() for piece in batch)
+    return CONSOLIDATION_PROMPT.format(day=day, records=records)
 
 
 def _json_array(raw: str) -> list:
@@ -322,17 +287,38 @@ def _operation_id(day: str, lessons: list[Lesson]) -> str:
 def _record_consolidation(day: str, count: int, records: int, digest: str) -> None:
     def mutate(state: dict) -> None:
         days = state.setdefault("consolidated_session_days", {})
+        progress = state.get(PROGRESS_KEY)
+        read = _marks_of(progress.pop(day, None)) if isinstance(progress, dict) else {}
         days[day] = {
             "at": datetime.now().isoformat(timespec="seconds"),
             "records": records,
             "items": count,
             "record_set": digest,
+            "read": read,
         }
-        progress = state.get(PROGRESS_KEY)
-        if isinstance(progress, dict):
-            progress.pop(day, None)
+        _drop_old_marks(days)
 
     update_state(mutate)
+
+
+def _marks_of(stored: object) -> dict:
+    marks = stored.get("read") if isinstance(stored, dict) else None
+    return marks if isinstance(marks, dict) else {}
+
+
+def _drop_old_marks(days: dict) -> None:
+    newest = datetime.strptime(max(days), "%Y-%m-%d")
+    oldest = (newest - timedelta(days=READ_MARK_DAYS)).strftime("%Y-%m-%d")
+    for day, stored in days.items():
+        if day < oldest and isinstance(stored, dict):
+            stored.pop("read", None)
+
+
+def _read_marks(vault: Path, state: dict | None) -> ReadMarks:
+    """What every day read so far, closed or still in progress."""
+    stored = [dict(state or {}).get(key) for key in ("consolidated_session_days", PROGRESS_KEY)]
+    days = [item for group in stored if isinstance(group, dict) for item in group.items()]
+    return ReadMarks(vault, [(day, _marks_of(entry)) for day, entry in days])
 
 
 # A batch whose reply cannot be read this many times is recorded as failed and
@@ -359,6 +345,7 @@ class _Progress:
     failed: list[str]
     items: int = 0
     written: str | None = None
+    read: dict[str, dict] = field(default_factory=dict)
 
     def finished(self, key: str, count: int, path: str | None) -> None:
         self.done.add(key)
@@ -378,6 +365,7 @@ class _Progress:
             "failed": list(self.failed),
             "items": self.items,
             "written": self.written,
+            "read": self.read,
         }
 
 
@@ -401,6 +389,7 @@ def _day_progress(state: dict | None, day: str) -> _Progress:
         list(stored["failed"]),
         int(stored["items"]),
         stored["written"],
+        _marks_of(stored),
     )
 
 
@@ -411,12 +400,12 @@ def _save_progress(day: str, progress: _Progress) -> None:
     update_state(mutate)
 
 
-def _batch_key(vault: Path, day: str, batch: list[Path]) -> str:
-    """A batch's identity: its vault, its day and the bytes of every record in it."""
+def _batch_key(vault: Path, day: str, batch: list[Piece]) -> str:
+    """A batch's identity: its vault, its day and the text of every piece in it."""
     from reliable_memory import sha256_bytes
 
     parts = [str(Path(vault).resolve()), day]
-    parts.extend(f"{path.name}:{sha256_bytes(path.read_bytes())}" for path in batch)
+    parts.extend(piece.identity() for piece in batch)
     return sha256_bytes("\n".join(parts).encode("utf-8"))
 
 
@@ -433,7 +422,9 @@ def _already_consolidated(vault: Path, state: dict, day: str) -> bool:
 
     A day consolidated before this digest existed carries none, and stays closed:
     re-reading the whole imported history would cost a provider call per batch of
-    it and could not find anything new.
+    it and could not find anything new. A record that grew after it was read — a
+    session that went on past the pass — reopens the day too, and only its new end
+    is read.
     """
     stored = _consolidation_record(state, day)
     if stored is None:
@@ -441,7 +432,9 @@ def _already_consolidated(vault: Path, state: dict, day: str) -> bool:
     recorded = stored.get("record_set")
     if not isinstance(recorded, str) or not recorded:
         return True
-    return recorded == record_set_digest(vault, day)
+    if recorded != record_set_digest(vault, day):
+        return False
+    return unchanged(session_records(vault, day), stored.get("read"))
 
 
 # The same bound the compile gives its provider calls (`COMPILE_PROVIDER_CEILING_S`).
@@ -473,13 +466,13 @@ def _write_block(day: str, lessons: list[Lesson], moment: datetime, key: str) ->
 
 
 def _consolidate_batch(
-    day: str, batch: list[Path], call, moment: datetime, key: str
+    day: str, batch: list[Piece], call, moment: datetime, key: str
 ) -> tuple[int, str | None]:
     """(durable items written, path) for one prompt's worth of records."""
     reply = call(build_prompt(day, batch))
     if not reply:
         raise ConsolidationUnavailable("consolidation provider returned nothing")
-    lessons = grounded_lessons(reply, batch)
+    lessons = grounded_lessons(reply, [piece.path for piece in batch])
     if not lessons:
         return 0, None
     return len(lessons), str(_write_block(day, lessons, moment, key))
@@ -521,18 +514,21 @@ def consolidate_day(
     skipped = _skip_reason(vault, day, state)
     if skipped is not None:
         return {"status": "skipped", "reason": skipped, "items": 0}
+    # Taken before the records are read: one that arrives meanwhile reopens the day.
+    digest = record_set_digest(vault, day)
     paths = session_records(vault, day)
-    batches = record_batches(paths)
+    plan = plan_day(vault, paths, _read_marks(vault, state))
+    batches = plan.batches
     keys = [_batch_key(vault, day, batch) for batch in batches]
     progress = _day_progress(state, day)
     logged = _batches_to_find(vault, day, keys, progress)
-    run = _BatchRun(day, call, moment or datetime.now(), progress, deadline, logged)
-    run.all(batches, keys)
+    run = _BatchRun(day, call, moment or datetime.now(), progress, plan, keys, deadline, logged)
+    run.all()
     if not set(keys) <= progress.done:
         return _day_outcome("partial", progress, len(batches))
-    _record_consolidation(
-        day, progress.items, len(paths), record_set_digest(vault, day)
-    )
+    if not batches:
+        run.save()
+    _record_consolidation(day, progress.items, len(paths), digest)
     return _day_outcome(_finished_status(progress), progress, len(batches))
 
 
@@ -556,6 +552,8 @@ class _BatchRun:
     call: object
     when: datetime
     progress: _Progress
+    plan: Plan
+    keys: list[str]
     deadline: float | None
     logged: frozenset[str] = frozenset()
     attempted: int = 0
@@ -566,20 +564,24 @@ class _BatchRun:
             return True
         return self.attempted >= MAX_BATCHES_PER_RUN
 
-    def all(self, batches: list[list[Path]], keys: list[str]) -> None:
+    def save(self) -> None:
+        self.progress.read = self.plan.marks(key in self.progress.done for key in self.keys)
+        _save_progress(self.day, self.progress)
+
+    def all(self) -> None:
         """At most one run's worth of batches; the rest wait for the next run."""
-        for index, (batch, key) in enumerate(zip(batches, keys)):
+        for index, (batch, key) in enumerate(zip(self.plan.batches, self.keys)):
             if self.spent():
                 return
             self.one(index, batch, key)
 
-    def one(self, index: int, batch: list[Path], key: str) -> None:
+    def one(self, index: int, batch: list[Piece], key: str) -> None:
         if key in self.progress.done:
             return
         self.attempted += 1
         if key in self.logged:
             self.progress.finished(key, 0, None)
-            _save_progress(self.day, self.progress)
+            self.save()
             return
         try:
             count, path = _consolidate_batch(
@@ -589,7 +591,7 @@ class _BatchRun:
             self.progress.failed_once(key)
         else:
             self.progress.finished(key, count, path)
-        _save_progress(self.day, self.progress)
+        self.save()
 
 
 def _out_of_time(deadline: float | None) -> bool:

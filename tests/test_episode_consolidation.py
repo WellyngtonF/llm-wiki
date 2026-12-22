@@ -16,6 +16,7 @@ import pytest
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
 
+import consolidation_plan  # noqa: E402
 import episode_consolidation as consolidation  # noqa: E402
 
 RECORD = """---
@@ -200,9 +201,10 @@ def test_a_day_with_nothing_durable_is_marked_done(vault: Path, monkeypatch) -> 
 
 
 def test_the_prompt_carries_the_records(vault: Path) -> None:
-    prompt = consolidation.build_prompt(
-        "2026-08-23", consolidation.session_records(vault, "2026-08-23")
-    )
+    records = consolidation.session_records(vault, "2026-08-23")
+    plan = consolidation_plan.plan_day(vault, records, consolidation_plan.ReadMarks(vault, []))
+
+    prompt = consolidation.build_prompt("2026-08-23", plan.batches[0])
 
     assert "=== session abc123 ===" in prompt
     assert "systemd user timers survive a reboot" in prompt
@@ -298,7 +300,7 @@ def test_a_busy_day_is_read_in_batches_not_truncated(tmp_path, monkeypatch):
     day = "2026-08-23"
     directory = vault / "knowledge/raw/sessions" / day
     directory.mkdir(parents=True)
-    for index in range(episode_consolidation.MAX_RECORDS * 2 + 1):
+    for index in range(consolidation_plan.MAX_RECORDS * 2 + 1):
         (directory / f"s{index:03d}.md").write_text(
             f"---\ntype: raw-source\n---\n# Session s{index:03d}\n\nuser: line {index}\n",
             encoding="utf-8",
@@ -313,7 +315,7 @@ def test_a_busy_day_is_read_in_batches_not_truncated(tmp_path, monkeypatch):
     outcome = episode_consolidation.consolidate_day(vault, day, call=call, state={})
 
     assert outcome["batches"] == 3
-    assert seen == [episode_consolidation.MAX_RECORDS, episode_consolidation.MAX_RECORDS, 1]
+    assert seen == [consolidation_plan.MAX_RECORDS, consolidation_plan.MAX_RECORDS, 1]
 
 
 def test_pending_days_are_the_ones_never_consolidated(tmp_path):
@@ -346,7 +348,7 @@ def test_two_batches_of_one_day_get_distinct_timestamps(tmp_path, monkeypatch):
     day = "2026-08-23"
     directory = vault / "knowledge/raw/sessions" / day
     directory.mkdir(parents=True)
-    for index in range(episode_consolidation.MAX_RECORDS + 1):
+    for index in range(consolidation_plan.MAX_RECORDS + 1):
         (directory / f"s{index:03d}.md").write_text(
             f"---\ntype: raw-source\n---\n# Session\n\nuser: line {index}\n",
             encoding="utf-8",
