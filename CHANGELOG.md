@@ -65,6 +65,9 @@ Versioning follows [Semantic Versioning](https://semver.org/).
   Run the installer again to apply it.
 - **A code index refresh after one edit reads only the records it reuses**: 0.09 s
   instead of 0.9 s for that step.
+- **A hook keeps its idle database connections until it ends** and compresses the
+  previous image of a page once, not once per append. `doctor` resolves a listed folder
+  once: 1.7 s of CPU instead of 1.8 s.
 
 - **The reranker runs on Apple-silicon Macs** (ADR 0017). Its int8 precision has no
   engine on macOS, so it never loaded there. It now runs in half precision on the GPU

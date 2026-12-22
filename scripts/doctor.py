@@ -19,7 +19,7 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -248,6 +248,31 @@ def _kind_of_stat(path: Path, root: Path, info: os.stat_result) -> str:
     if not _within(path, root):
         return "outside"
     return _regular_kind(info)
+
+
+def _listed_kinds(entries: list[Path], root: Path) -> Iterator[str]:
+    """The kind of each entry a directory scan returned, in order.
+
+    An entry that is not itself a link resolves to its directory's resolved path
+    plus its own name, so each directory is resolved once, not once per entry.
+    """
+    inside: dict[Path, bool] = {}
+    for entry in entries:
+        try:
+            info = entry.lstat()
+        except FileNotFoundError:
+            yield "missing"
+            continue
+        except OSError:
+            yield "unsafe"
+            continue
+        if stat.S_ISLNK(info.st_mode):
+            yield "symlink"
+            continue
+        parent = entry.parent
+        if parent not in inside:
+            inside[parent] = _within(parent, root)
+        yield _regular_kind(info) if inside[parent] else "outside"
 
 
 def _regular_kind(info: os.stat_result) -> str:
@@ -667,9 +692,9 @@ def _transaction_artifacts(state_root: Path, deadline: float) -> tuple[set[str],
     )
     identifiers: set[str] = set()
     unsafe = truncated or error
-    for entry in entries:
+    for entry, kind in zip(entries, _listed_kinds(entries, state_root)):
         if (
-            _safe_kind(entry, state_root)[0] != "directory"
+            kind != "directory"
             or re.fullmatch(r"[0-9a-z_-]{1,128}", entry.name) is None
         ):
             unsafe = True
@@ -2244,7 +2269,7 @@ def _empty_archive_details() -> dict:
 
 
 def _any_irregular_entry(entries: list[Path], state_root: Path) -> bool:
-    return any(_safe_kind(item, state_root)[0] != "regular" for item in entries)
+    return any(kind != "regular" for kind in _listed_kinds(entries, state_root))
 
 
 def _record_quarantine_state(
