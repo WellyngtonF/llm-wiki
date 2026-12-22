@@ -175,6 +175,8 @@ def _rendered_antigravity_step(entry: Mapping[str, object]) -> list[str]:
 
 
 def _rendered_entry(entry: Mapping[str, object]) -> list[str]:
+    if entry.get("type") == CONVERSATION_TYPE:
+        return _said_before(entry)
     if entry.get("type") == "response_item":
         return _rendered_codex_message(entry.get("payload"))
     if "step_index" in entry:
@@ -217,6 +219,7 @@ def _decoded_entry(line: str) -> Mapping[str, object] | None:
 
 
 CAPTURE_GAP_TYPE = "capture_gap"
+CAPTURE_GAP_PHRASE = "bytes of this transcript were not captured; "
 
 
 def capture_gap_line(dropped_bytes: int) -> str:
@@ -227,11 +230,39 @@ def capture_gap_line(dropped_bytes: int) -> str:
     See `docs/research/2026-09-17-the-evidence-fits-its-record-and-says-what-it-dropped.md`.
     """
     note = (
-        f"_({dropped_bytes} bytes of this transcript were not captured; "
+        f"_({dropped_bytes} {CAPTURE_GAP_PHRASE}"
         "the durable record keeps the beginning and the end.)_"
     )
     entry = {"type": CAPTURE_GAP_TYPE, "dropped_bytes": dropped_bytes, "note": note}
     return json.dumps(entry, ensure_ascii=False)
+
+
+CONVERSATION_TYPE = "capture_conversation"
+
+
+def conversation_line(line: str) -> str | None:
+    """What this transcript line puts in a record, as one line; None when nothing.
+
+    Nearly all of a long transcript is tool output, which a record never keeps. A
+    capture that must fit a bound carries these lines instead of the raw ones
+    (ADR 0025). They render exactly as the line they stand for.
+    """
+    entry = _decoded_entry(line)
+    if entry is None:
+        return None
+    if _gap_note(entry) is not None:
+        return line.strip()
+    said = _rendered_entry(entry)
+    if not said:
+        return None
+    return json.dumps({"type": CONVERSATION_TYPE, "said": said}, ensure_ascii=False)
+
+
+def _said_before(entry: Mapping[str, object]) -> list[str]:
+    said = entry.get("said")
+    if not isinstance(said, list):
+        return []
+    return [line for line in said if isinstance(line, str)]
 
 
 def _gap_note(entry: Mapping[str, object] | None) -> str | None:
@@ -312,6 +343,24 @@ def _redacted_body(body: str) -> str:
     from secret_redact import redact_secrets
 
     return redact_secrets(body[: MAX_EVIDENCE_BYTES + REDACTION_SLACK_CHARS])
+
+
+def record_was_cut(document: str) -> bool:
+    """Whether a stored record says that part of its session is missing."""
+    return CAPTURE_GAP_PHRASE in document or document.endswith(TRUNCATION_NOTE)
+
+
+def split_record(document: str) -> tuple[str, str]:
+    """(header and title, conversation) of a stored record.
+
+    The header names the capture that wrote it, so it changes when the session goes
+    on; the conversation only grows.
+    """
+    before, title, after = document.partition("\n# Session ")
+    if not title:
+        return "", document
+    name, _, body = after.partition("\n")
+    return f"{before}{title}{name}\n", body
 
 
 def _document_from_body(fields: Mapping[str, object], body: str) -> str:

@@ -243,6 +243,7 @@ def _opening_steps() -> list[_Step]:
         _reclaim_step(),
         _refused_appends_step(),
         _queue_step(),
+        _complete_records_step(),
         _episode_step(),
     ]
 
@@ -264,8 +265,10 @@ def _queue_step() -> _Step:
 
 # The consolidation starts no new batch after this; one batch (a model call and its
 # write) fits in the margin before the step's kill. See
-# `docs/research/2026-09-14-every-budget-inside-its-step.md`.
-EPISODE_BUDGET_SECONDS = 180
+# `docs/research/2026-09-14-every-budget-inside-its-step.md`. A call takes about 40 s,
+# so this is one run's share of twenty: records are read whole (ADR 0026), and the
+# 180 s that were enough for their two ends would leave a busy day for several nights.
+EPISODE_BUDGET_SECONDS = 900
 
 
 def provider_margin_seconds() -> int:
@@ -279,6 +282,26 @@ def provider_margin_seconds() -> int:
     from llm_client import worst_case_call_seconds
 
     return STEP_START_MARGIN_SECONDS + worst_case_call_seconds()
+
+
+# A night's work is a few seconds: a session is cut only when its conversation is
+# larger than a record. The budget is for the first night, which completes a month.
+COMPLETE_RECORDS_BUDGET_SECONDS = 300
+
+
+def _complete_records_step() -> _Step:
+    """Give the day's cut session records the conversation a hook could not carry.
+
+    After the queue, which writes the last captures of the day, and before the
+    consolidation, which reads the records (ADR 0025).
+    """
+    return _Step(
+        "Step 1a: completing cut session records...",
+        "complete_records",
+        _script("complete_session_records.py")
+        + ["--apply", "--budget-seconds", str(COMPLETE_RECORDS_BUDGET_SECONDS)],
+        COMPLETE_RECORDS_BUDGET_SECONDS + STEP_START_MARGIN_SECONDS,
+    )
 
 
 def _episode_step() -> _Step:

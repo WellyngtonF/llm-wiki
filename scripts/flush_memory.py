@@ -1588,6 +1588,18 @@ def _session_time(record: Mapping[str, object], now: Callable[[], datetime]) -> 
     return _believable_session_time(occurred, moment) or moment
 
 
+def _transcript_for_record(path: Path) -> str:
+    """The transcript, or its conversation when the file is too large to read whole."""
+    from conversation_excerpt import RECORD_CONVERSATION_BYTES, conversation_excerpt
+
+    readable = path.exists() and _transcript_path_allowed(path)
+    if readable and path.stat().st_size > MAX_RECORD_CHARS:
+        excerpt = conversation_excerpt(path, RECORD_CONVERSATION_BYTES)
+        if excerpt is not None:
+            return excerpt
+    return read_transcript_tail(path, max_chars=MAX_RECORD_CHARS)
+
+
 def _keep_transcript_record(args: argparse.Namespace) -> None:
     """The same record for the detached flush path, which reads the file itself."""
     from session_evidence import write_session_evidence
@@ -1598,7 +1610,7 @@ def _keep_transcript_record(args: argparse.Namespace) -> None:
     # be tens of thousands of characters, so a 60k tail can start inside one and
     # leave no complete line to render. The record is for storage, not for a
     # context window, and the rendered result is bounded on its own.
-    transcript = read_transcript_tail(Path(args.transcript), max_chars=MAX_RECORD_CHARS)
+    transcript = _transcript_for_record(Path(args.transcript))
     if not transcript:
         return
     fields = {

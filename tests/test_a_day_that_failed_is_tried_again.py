@@ -17,6 +17,7 @@ SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
+import consolidation_plan  # noqa: E402
 import episode_consolidation as consolidation  # noqa: E402
 from reply_json import reply_array  # noqa: E402
 
@@ -42,7 +43,7 @@ def _state_after_failure(vault: Path, monkeypatch) -> dict:
 
 
 def test_a_rerun_skips_the_batch_that_already_finished(tmp_path, monkeypatch):
-    vault = _vault(tmp_path, consolidation.MAX_RECORDS + 1)
+    vault = _vault(tmp_path, consolidation_plan.MAX_RECORDS + 1)
     state = _state_after_failure(vault, monkeypatch)
     prompts: list[str] = []
     recorded: dict = {}
