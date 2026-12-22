@@ -6,7 +6,7 @@ The shared server is stateless. It keeps no MCP session, so nothing one agent di
 
 ## Consequences
 
-- One process lives for the logon session. This is a persistent process, which the earlier contracts ruled out ("no persistent daemon"). The owner approved it for this one purpose. It is not a scheduler, a queue worker or a watcher. It answers MCP calls and nothing else.
+- One process lives for the logon session. This is a persistent process, which the earlier contracts ruled out ("no persistent daemon"). The owner approved it for this one purpose. It is not a scheduler, a queue worker or a watcher. It answers MCP calls and, since 2026-12-22, the compile's request for query vectors (ADR 0016), and nothing else.
 - A Windows logon task, `LLMWiki-McpHttp` (`scripts/install-mcp-http-task.ps1`), starts it with the vault's `pythonw`, so no console window opens. The task is opt-in. Registering it changes no agent configuration.
 - `--ensure` binds the port before it loads any model. The bind is the single-instance guard: a second start exits 0 without loading anything. On Windows the socket is `SO_EXCLUSIVEADDRUSE`, so no other socket can take the port.
 - `POST /admin/shutdown`, behind the same guard, stops the server after the calls in flight. After a fast-forward that brought in new code, the nightly pass uses it to restart a running server (`mcp_endpoint.restart_shared_server`). A server that is not running stays stopped.

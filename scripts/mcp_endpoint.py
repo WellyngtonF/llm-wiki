@@ -6,6 +6,9 @@ module only names the endpoint and talks to it. ADR 0008.
 """
 from __future__ import annotations
 
+import http.client
+import json
+import math
 import os
 import socket
 import subprocess
@@ -22,6 +25,11 @@ DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 47615
 MCP_ENDPOINT_PATH = "/mcp"
 SHUTDOWN_PATH = "/admin/shutdown"
+QUERY_VECTORS_PATH = "/query-vectors"
+MAX_QUERY_TEXTS = 32
+MAX_QUERY_VECTORS_BODY_BYTES = 256 * 1024
+MAX_QUERY_VECTORS_ANSWER_BYTES = 4 * 1024 * 1024
+QUERY_VECTORS_SECONDS = 5.0
 # On Windows the clients read the bearer token from this user environment
 # variable, which every process inherits. On macOS an app started from the Dock
 # or by T3 Code never sees a shell profile export, so there Claude reads the
@@ -166,6 +174,61 @@ def request_shutdown(
         return f"refused_{error.code}"
     except (urllib.error.URLError, OSError):
         return "not_running" if not is_listening(host, port) else "unreachable"
+
+
+def request_query_vectors(
+    texts: list[str],
+    model_id: str,
+    model_revision: str,
+    host: str = DEFAULT_HOST,
+    port: int = DEFAULT_PORT,
+    token_path: Path | None = None,
+) -> list[list[float]] | None:
+    """Query vectors from the shared server's resident model, or None. ADR 0016.
+
+    None covers every way it can fail to answer: no server, one still warming, an
+    older one, a busy one, or another model. The caller then encodes by itself.
+    """
+    token = read_token(token_path)
+    if token is None:
+        return None
+    body = {"model": model_id, "revision": model_revision, "texts": texts}
+    shown = f"[{host}]" if ":" in host else host
+    request = urllib.request.Request(
+        f"http://{shown}:{port}{QUERY_VECTORS_PATH}",
+        data=json.dumps(body).encode("utf-8"),
+        method="POST",
+        headers={**bearer_headers(token), "Content-Type": "application/json"},
+    )
+    # The text is private: never through a proxy the environment names.
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(request, timeout=QUERY_VECTORS_SECONDS) as response:
+            raw = response.read(MAX_QUERY_VECTORS_ANSWER_BYTES + 1)
+        return _vectors_in(raw, len(texts))
+    except (OSError, ValueError, http.client.HTTPException):
+        return None
+
+
+def _vectors_in(raw: bytes, count: int) -> list[list[float]] | None:
+    """`count` finite vectors of one width, or None."""
+    if len(raw) > MAX_QUERY_VECTORS_ANSWER_BYTES:
+        return None
+    answer = json.loads(raw)
+    vectors = answer.get("vectors") if isinstance(answer, dict) else None
+    if not isinstance(vectors, list) or len(vectors) != count:
+        return None
+    if not all(isinstance(vector, list) and vector for vector in vectors):
+        return None
+    if len({len(vector) for vector in vectors}) != 1:
+        return None
+    if not all(_is_finite_number(value) for vector in vectors for value in vector):
+        return None
+    return vectors
+
+
+def _is_finite_number(value: object) -> bool:
+    return type(value) in (int, float) and math.isfinite(value)
 
 
 def is_listening(host: str = DEFAULT_HOST, port: int = DEFAULT_PORT) -> bool:

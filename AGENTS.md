@@ -92,8 +92,8 @@ for events MCP cannot observe. Automatic health context is injected only when
 token in `run/mcp-http/token`) may serve every agent instead of one stdio server per
 session; the `LLMWiki-McpHttp` logon task (Windows) or the
 `io.github.ekgardt.llm-wiki.mcp-http` LaunchAgent (macOS, ADR 0013) starts it and
-the nightly restarts it after an update. It answers MCP calls and nothing else —
-see ADR 0008.
+the nightly restarts it after an update. It answers MCP calls and the
+compile's request for query vectors, and nothing else — see ADR 0008 and ADR 0016.
 
 **Approved audit-closure contract (2026-08-15):** Cognee is retired from the
 supported product; existing `cache/cognee/` is disposable legacy cache and is not

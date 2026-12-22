@@ -8,6 +8,13 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- **The shared MCP server needs about 0.5 GB on macOS instead of 1.8 GB** (ADR 0016).
+  Its encoder only reads questions, so it stays on the CPU, where the Metal driver
+  keeps no memory for it. A question near the token limit takes about 50 ms longer. The
+  compile now asks that server for its query vectors and loads no model of its own
+  while the server answers: 0.9 s of CPU and 70 MB for its similar-notes search,
+  instead of 3.6 s and 1.7 GB.
+
 - **A compile costs about an eighth of the CPU it did.** Measured with a fake model on
   one vault of about 800 pages, with byte-identical prompts: 76.2 s of CPU became
   11.0 s, and 89.8 s of wall time became 19.7 s. It opened the transaction ledger once
