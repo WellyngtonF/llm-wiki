@@ -17,9 +17,11 @@ import sqlite3
 import stat
 import subprocess
 import sys
+import threading
 import time
 import unicodedata
 import warnings
+import weakref
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
@@ -559,6 +561,95 @@ def _harden_runtime_owner_only(path: Path, mode: int) -> None:
     _set_owner_only(Path(path), mode)
 
 
+class _LentConnection(sqlite3.Connection):
+    """A connection that `close` hands back to the scope it was opened in."""
+
+    lent_as: tuple[object, ...] | None = None
+
+    def __init__(self, *arguments: Any, **options: Any) -> None:
+        super().__init__(*arguments, **options)
+        self._cursors: weakref.WeakSet[sqlite3.Cursor] = weakref.WeakSet()
+
+    def cursor(self, *arguments: Any, **options: Any) -> sqlite3.Cursor:
+        return self._tracked(super().cursor(*arguments, **options))
+
+    def execute(self, *arguments: Any) -> sqlite3.Cursor:
+        return self._tracked(super().execute(*arguments))
+
+    def _tracked(self, cursor: sqlite3.Cursor) -> sqlite3.Cursor:
+        self._cursors.add(cursor)
+        return cursor
+
+    def close(self) -> None:
+        idle = getattr(_SHARED, "idle", None)
+        if idle is None or self.lent_as is None or self.in_transaction or self.lent_as in idle:
+            self.really_close()
+            return
+        # A query left half read holds a lock that would refuse every writer.
+        for cursor in list(self._cursors):
+            cursor.close()
+        self.set_progress_handler(None, 0)
+        idle[self.lent_as] = self
+
+    def really_close(self) -> None:
+        super().close()
+
+
+_SHARED = threading.local()
+
+
+@contextlib.contextmanager
+def shared_operational_connections() -> Iterator[None]:
+    """Let this thread reuse an idle runtime connection until the block ends.
+
+    Opening one costs about 0.8 ms, most of it SQLite reading the schema again, and
+    a recording hook opens 40 to 90 of them. A connection in use is never shared: a
+    nested open still gets one of its own.
+    """
+    if getattr(_SHARED, "idle", None) is not None:
+        yield
+        return
+    _SHARED.idle = {}
+    try:
+        yield
+    finally:
+        idle, _SHARED.idle = _SHARED.idle, None
+        for connection in idle.values():
+            connection.really_close()
+
+
+def _idle_connection(
+    path: Path, contract: OperationalDatabaseContract | None, busy_ms: int
+) -> _LentConnection | None:
+    """An idle connection to exactly the file `path` names now, or None."""
+    idle = getattr(_SHARED, "idle", None)
+    if not idle:
+        return None
+    try:
+        info = path.stat(follow_symlinks=False)
+    except OSError:
+        return None
+    connection = idle.pop((str(path), info.st_dev, info.st_ino, contract), None)
+    if connection is None:
+        return None
+    connection.isolation_level = None
+    connection.row_factory = sqlite3.Row
+    connection.execute(f"PRAGMA busy_timeout={busy_ms:d}")
+    connection.execute("PRAGMA foreign_keys=ON")
+    if contract is not None:
+        _validate_or_initialize_operational_contract(connection, contract, initialize=False)
+    return connection
+
+
+def _lend(
+    connection: _LentConnection, path: Path, contract: OperationalDatabaseContract | None
+) -> _LentConnection:
+    if getattr(_SHARED, "idle", None) is not None:
+        info = path.stat(follow_symlinks=False)
+        connection.lent_as = (str(path), info.st_dev, info.st_ino, contract)
+    return connection
+
+
 def open_operational_db(
     path: Path,
     *,
@@ -569,12 +660,16 @@ def open_operational_db(
     """Open an owner-restricted rollback-journal operational database."""
     _require_operational_open_arguments(busy_ms, contract, initialize_contract)
     path = Path(path)
+    idle = None if initialize_contract else _idle_connection(path, contract, busy_ms)
+    if idle is not None:
+        return idle
     validate_state_root(path.parent)
     expected = _operational_db_identity(path)
     connection = sqlite3.connect(
         path,
         timeout=busy_ms / 1_000,
         isolation_level=None,
+        factory=_LentConnection,
     )
     try:
         _configure_operational_connection(
@@ -585,7 +680,7 @@ def open_operational_db(
             contract=contract,
             initialize_contract=initialize_contract,
         )
-        return connection
+        return _lend(connection, path, contract)
     except Exception:
         connection.close()
         raise

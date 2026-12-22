@@ -38,6 +38,7 @@ from project_journal import (
     CheckpointReducer,
     recover_project_handoff,
 )
+from reliable_memory import shared_operational_connections
 from secret_redact import redact_secrets
 from session_start_project_state import working_repository
 from work_state import Placement, Unregistered, placement_of, work_state_store
@@ -3966,7 +3967,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         mode = _cli_mode(args)
         if mode is not None:
             return mode(args)
-        output = _run_cli_event(args)
+        with shared_operational_connections():
+            output = _run_cli_event(args)
     except (Exception, SystemExit) as error:  # noqa: BLE001
         _record_cli_capture_failure(args, error)
         # The reason on the hook's own stderr, not only in the failure log:
