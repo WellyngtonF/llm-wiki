@@ -55,6 +55,7 @@ from reliable_memory import (
     _set_owner_only,
     begin_immediate,
     canonical_json_bytes,
+    checked_recently,
     database_structure_sound,
     durable_publish_file,
     fsync_directory,
@@ -63,6 +64,7 @@ from reliable_memory import (
     open_readonly_operational_db,
     publish_runtime_file,
     read_runtime_bytes,
+    remember_check,
     restricted_relative_path,
     run_resumable_migration,
     sha256_bytes,
@@ -1553,6 +1555,9 @@ def _require_inside_state_root(path: Path, state_root: Path) -> None:
 
 def _require_v3_invariants(database: sqlite3.Connection) -> None:
     _require_v3_integrity(database)
+    path = database.execute("PRAGMA database_list").fetchone()[2]
+    if checked_recently(path, "invariants"):
+        return
     if _v3_operation_violations(database) or not _coordinator_v3_cross_table_invariant(
         database
     ):
@@ -1560,6 +1565,7 @@ def _require_v3_invariants(database: sqlite3.Connection) -> None:
             "coordinator_v3_validation_failed",
             "coordinator v3 database invariant failed",
         )
+    remember_check(path, "invariants")
 
 
 def _require_v3_integrity(database: sqlite3.Connection) -> None:

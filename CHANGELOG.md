@@ -69,6 +69,11 @@ Versioning follows [Semantic Versioning](https://semver.org/).
   previous image of a page once, not once per append: a tool-use hook that records takes
   0.12 s of CPU instead of 0.14 s. `doctor` resolves a listed folder once: 1.7 s instead
   of 1.8 s.
+- **Hooks and the compile accept a full check of the transaction ledger that passed in
+  the last hour** (ADR 0021): 0.1 ms instead of 131 ms on a ledger of 266 MB. The
+  nightly, doctor, adoption, repair and backup still read all of it.
+- **A code index holds no search index** (ADR 0022). Nothing read it. An older release
+  cannot read the new indexes: after a rollback, index each repository again.
 
 - **The reranker runs on Apple-silicon Macs** (ADR 0017). Its int8 precision has no
   engine on macOS, so it never loaded there. It now runs in half precision on the GPU

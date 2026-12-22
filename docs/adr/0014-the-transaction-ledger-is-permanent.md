@@ -19,6 +19,7 @@ What made them large was one precondition per live knowledge page in every compi
 - Before this change the ledger grew by about 4.5 MiB a day, and that rate grew with the vault. After it, the ledger grows by roughly 0.7 GiB a year at the current capture rate. That rate is measured from the rows that were not compile preconditions. At that rate the warning arrives years from now, not days.
 - Adoption validation runs `PRAGMA integrity_check` on the ledger once per process, so every hook pays for it. That took 0.3 s at 256 MiB, and it grows linearly with the file. This is part of why doctor warns at 75% rather than at the bound.
   Since 2026-12-22 a process remembers a sound answer for as long as the file's identity, size and timestamps do not change (`reliable_memory.database_structure_sound`). Until then one hook ran the check up to three times on the same bytes. A fault is never remembered, and a file written in the last 20 ms or read on Windows is always checked again.
+  Since the same day the hooks and the compile also accept a check another process passed in the last hour (ADR 0021).
 - A compile that also carries a `claim_tree_manifest` still stores one entry per page in it. Those were 181 of the 2,282 large rows. That manifest is re-read on every publication attempt and has its own retry design, so it is left as it is.
 - The ledger still has no retirement. Retiring old rows would need archived bags that no longer validate against the live coordinator, which is a separate decision. When doctor warns, that decision is due.
 

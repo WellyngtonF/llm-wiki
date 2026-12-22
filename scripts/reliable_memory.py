@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import contextvars
 import ctypes
 import errno
 import functools
@@ -1048,6 +1049,8 @@ def database_structure_sound(database: sqlite3.Connection) -> bool:
     any write since asks again, and a fault is never remembered.
     """
     path = database.execute("PRAGMA database_list").fetchone()[2]
+    if not database.in_transaction and checked_recently(path, "structure"):
+        return True
     # Changes still inside a transaction are not in the file yet, so it cannot vouch.
     identity = None if database.in_transaction else _database_file_identity(path)
     if identity is not None and _SOUND_DATABASES.get(path) == identity:
@@ -1056,7 +1059,77 @@ def database_structure_sound(database: sqlite3.Connection) -> bool:
         return False
     if identity is not None and _database_file_identity(path) == identity:
         _SOUND_DATABASES[path] = identity
+    if not database.in_transaction:
+        remember_check(path, "structure")
     return True
+
+
+# How long one full read of a runtime database answers for the hooks and the compile,
+# which ask for this answer. Everything else reads the database whole.
+RECENT_CHECK_SECONDS = 3_600
+_RECENT_CHECK_IS_ENOUGH: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "recent_check_is_enough", default=False
+)
+
+
+@contextlib.contextmanager
+def recent_check_is_enough() -> Iterator[None]:
+    """Let the opens inside accept a full check another process made this hour."""
+    token = _RECENT_CHECK_IS_ENOUGH.set(True)
+    try:
+        yield
+    finally:
+        _RECENT_CHECK_IS_ENOUGH.reset(token)
+
+
+def _check_receipt_path(database: str, question: str) -> Path:
+    path = Path(database)
+    return path.parent.parent / "cache" / f"checked-{path.stem}-{question}.json"
+
+
+def checked_recently(database: str, question: str) -> bool:
+    """Whether this same file passed `question` in the last hour and has not shrunk."""
+    if not _RECENT_CHECK_IS_ENOUGH.get():
+        return False
+    try:
+        receipt = json.loads(_check_receipt_path(database, question).read_bytes()[:1024])
+        info = os.stat(database)
+        age = time.time() - receipt["checked_at"]
+        return (
+            [info.st_dev, info.st_ino] == receipt["file"]
+            and info.st_size >= receipt["size"]
+            and 0 <= age < RECENT_CHECK_SECONDS
+        )
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+
+
+def remember_check(database: str, question: str) -> None:
+    """Record a passed check. A lost record only means the next process asks again.
+
+    Only an open that would accept the record writes it: an inspection leaves no file.
+    """
+    if not _RECENT_CHECK_IS_ENOUGH.get():
+        return
+    receipt = _check_receipt_path(database, question)
+    pending = receipt.with_name(f".{receipt.name}.{secrets.token_hex(8)}.tmp")
+    try:
+        info = os.stat(database)
+        receipt.parent.mkdir(mode=0o700, exist_ok=True)
+        pending.write_text(
+            json.dumps(
+                {
+                    "checked_at": time.time(),
+                    "file": [info.st_dev, info.st_ino],
+                    "size": info.st_size,
+                }
+            ),
+            encoding="utf-8",
+        )
+        os.replace(pending, receipt)
+    except OSError:
+        with contextlib.suppress(OSError):
+            pending.unlink()
 
 
 # More than any runtime database may hold.

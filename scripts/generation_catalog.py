@@ -1703,16 +1703,30 @@ def _require_schema_contract(
     _require_v2_contract(normalized, graph_schema, seen)
 
 
-def _require_v2_artifacts(seen: set[str]) -> None:
+def _graph_only(manifest: dict[str, object]) -> bool:
+    return (
+        manifest["schema_version"] == "corpus-generation/v2"
+        and bool(manifest.get("code_roots"))
+        and _recorded_artifact_digest(manifest, "search.sqlite3") is None
+    )
+
+
+def _require_search_for_activation(manifest: dict[str, object]) -> None:
+    if _graph_only(manifest):
+        raise ValueError("a graph-only code generation cannot be activated")
+
+
+def _require_v2_artifacts(seen: set[str], *, code: bool) -> None:
     allowed = _V2_REQUIRED_ARTIFACTS | _V2_OPTIONAL_ARTIFACTS
-    if not _V2_REQUIRED_ARTIFACTS <= seen or not seen <= allowed:
+    required = _V2_REQUIRED_ARTIFACTS - {"search.sqlite3"} if code else _V2_REQUIRED_ARTIFACTS
+    if not required <= seen or not seen <= allowed:
         raise ValueError("corpus-generation/v2 has an invalid artifact contract")
 
 
 def _require_v2_contract(
     normalized: dict[str, object], graph_schema: str | None, seen: set[str]
 ) -> None:
-    _require_v2_artifacts(seen)
+    _require_v2_artifacts(seen, code=bool(normalized.get("code_roots")))
     if graph_schema != "evidence-graph/v2":
         raise ValueError("corpus-generation/v2 requires the Evidence Graph schema")
     if "repository_scope" not in normalized:
@@ -1743,6 +1757,12 @@ def _validate_artifact_databases(
             monotonic=monotonic,
             cancelled=cancelled,
         )
+        if _graph_only(normalized):
+            # A label alone must never waive validation of a memory index.
+            roots = _policy_code_roots(generation_path, normalized, state_root)
+            if list(roots) != normalized["code_roots"]:
+                raise ValueError("code roots differ from the bound source policy")
+            return
         validate_generation_fts_artifact(
             generation_path,
             normalized,
@@ -2765,6 +2785,7 @@ class GenerationCatalog:
             expected_active = _generation_id(expected_active)
         timestamp = _utc_timestamp(self._clock)
         with capability:
+            _require_search_for_activation(manifest)
             with self._write_transaction(deadline) as database:
                 _check_cancelled(cancelled)
                 outcome = self._cas_activate(
@@ -2795,6 +2816,7 @@ class GenerationCatalog:
         manifest, seal = self._registered_generation(
             identifier, deadline=deadline, cancelled=cancelled
         )
+        _require_search_for_activation(manifest)
         encoded = canonical_json_bytes(manifest)
         capability = self._acquire_seal_capability(
             self.generations_path / identifier,
@@ -3324,6 +3346,8 @@ class GenerationCatalog:
                     identifier, deadline, cancelled
                 )
             except (FileNotFoundError, PermissionError, TypeError, ValueError):
+                continue
+            if _graph_only(selected):
                 continue
             return selected, identifier, seal
         return None, None, None

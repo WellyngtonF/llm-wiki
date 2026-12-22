@@ -104,6 +104,7 @@ llm-wiki/                          ← vault root (= $LLM_WIKI_ROOT)
 │   │       ├── search.sqlite3          FTS5 chunks + keys; holds the `ledger` table
 │   │       ├── vectors.npy             optional
 │   │       └── vectors.json            optional
+│   ├── checked-*.json               when a runtime database last passed a full check (ADR 0021)
 │   ├── fact-keys/keys.sqlite3       nightly fact keys and ledger records, copied into the next build
 │   ├── models/mlx/                  the quantized reranker, one file; made again when missing (ADR 0018)
 │   ├── compile/                     validated content-addressed compile plans
@@ -261,7 +262,9 @@ The coordinator's transaction rows are a permanent ledger, because archived dail
 validate against them: it is read under its own 4 GiB bound (every other runtime
 database keeps 256 MiB), a compile records one `knowledge_tree` precondition instead
 of one hash per live page, and doctor degrades from 75% of the bound. See
-`docs/adr/0014-the-transaction-ledger-is-permanent.md`.
+`docs/adr/0014-the-transaction-ledger-is-permanent.md`. Hooks and the compile accept a full
+integrity check that passed in the last hour, recorded in
+`cache/checked-<database>-<question>.json` (ADR 0021).
 Blackboard adds only `blackboard_claim_epochs` and `blackboard_claims` to the exact
 coordinator-v3 schema. They provide bounded all-or-none resource claims, renewable
 logical leases, expiry/reclaim, and monotonic fencing; authoritative task, conflict,
@@ -400,7 +403,8 @@ fallback generation with the exact same scope. A scope mismatch returns no
 generation rather than reading another checkout's evidence.
 
 Every v2 generation contains `manifest.json`, canonical `source-manifest.json`,
-`evidence.sqlite3`, and `search.sqlite3`. Incremental builds also contain canonical
+`evidence.sqlite3`, and `search.sqlite3`; a generation of code has no
+`search.sqlite3`, because only memory is searched (ADR 0022). Incremental builds also contain canonical
 `incremental-manifest.json`, which records source deltas, ownership, dependency and
 workspace invalidation metadata, and exact reuse configuration. Optional vectors
 remain an all-or-nothing pair. `source-manifest.json` binds the captured source
@@ -726,7 +730,8 @@ or nonzero active state remains fail-closed.
   rollback-journal catalog provides repository-scoped active selection, CAS
   activation, validated fallback, orphan recovery, and deadlines. Corpus snapshots
   bind immutable captured bytes to source hashes; Evidence Graph v2 and FTS are
-  required artifacts built from the exact same snapshot. Incremental reuse never
+  required artifacts built from the exact same snapshot (code generations have no
+  FTS, ADR 0022). Incremental reuse never
   changes the requirement to publish a complete generation. POSIX collection is
   descriptor-authoritative; Windows reparse and identity checks are best effort.
   This adds no daemon or automatic legacy-cache removal.
@@ -762,7 +767,7 @@ cache/evidence-graph/generations/<generation-id>/
 ├── source-manifest.json
 ├── incremental-manifest.json    optional; present for incremental builds
 ├── evidence.sqlite3
-├── search.sqlite3                the FTS chunks with their keys, and the `ledger` table
+├── search.sqlite3                the FTS chunks with their keys, and the `ledger` table; absent for code
 ├── vectors.npy
 └── vectors.json
 ```
@@ -777,7 +782,8 @@ cache/evidence-graph/generations/<generation-id>/
   access counters, making retries idempotent. Telemetry sits beside the catalog and
   generations, never under `run/`.
   A v2 generation is immutable after activation and always contains the source
-  manifest, Evidence Graph, and FTS snapshot. The incremental manifest is optional;
+  manifest, Evidence Graph, and FTS snapshot. A generation of code is registered
+  without the FTS snapshot and is never activated (ADR 0022). The incremental manifest is optional;
   it describes reuse but never permits partial publication. The vector pair is
   optional and must
   be absent, complete, or explicitly stale; partial vectors are never silently

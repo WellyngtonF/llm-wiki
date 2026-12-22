@@ -124,6 +124,7 @@ from rebuild_memory_index import MAX_INDEX_BYTES, SKIP_NAMES, SUMMARY_RE  # noqa
 from reliable_memory import (  # noqa: E402
     _validate_rule,
     canonical_json_bytes,
+    recent_check_is_enough,
     sha256_bytes,
     validate_schema,
 )
@@ -5627,7 +5628,8 @@ def main() -> int:
         discarded = discard_unusable_receipts()
         print(f"discarded {len(discarded)} unusable receipt(s)")
         return 0
-    return _compile_under_lock(args)
+    with recent_check_is_enough():
+        return _compile_under_lock(args)
 
 
 def _compile_under_lock(
