@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 import contextlib
+import ctypes
 import errno
 import os
 import sqlite3
 import stat
 import subprocess
+import sys
 import threading
+import time
 import unicodedata
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, replace
@@ -599,6 +602,7 @@ server:/team on /Volumes/Team Share (nfs, nodev, nosuid)
     monkeypatch.setattr(
         reliable_memory, "_query_darwin_mounts", lambda: mount_output, raising=False
     )
+    monkeypatch.setattr(reliable_memory, "_native_darwin_mounts", lambda: None)
     monkeypatch.setattr(type(Path("/")), "resolve", lambda self, *, strict=False: self)
 
     assert reliable_memory._known_network_path(Path("/Volumes/Team Share/project")) is True
@@ -614,6 +618,7 @@ def test_darwin_mount_query_timeout_fails_open_for_unknown_path(monkeypatch):
         raise subprocess.TimeoutExpired(args[0], kwargs["timeout"])
 
     monkeypatch.setattr(reliable_memory.subprocess, "run", timeout)
+    monkeypatch.setattr(reliable_memory, "_native_darwin_mounts", lambda: None)
     assert reliable_memory._query_darwin_mounts() == ""
     assert reliable_memory._known_network_path(Path("/Users/local/state")) is False
 
@@ -629,6 +634,70 @@ def test_darwin_mount_query_is_bounded(monkeypatch):
     assert reliable_memory._query_darwin_mounts() == ""
     assert observed["timeout"] <= 2
     assert observed["check"] is False
+
+
+def _kernel_mounts(entries):
+    """A `getfsstat` that reports `entries`, truncating to the buffer like the real one."""
+
+    def getfsstat(buffer, size, _flags):
+        if buffer is None:
+            return len(entries)
+        room = size // ctypes.sizeof(reliable_memory._DarwinStatfs)
+        for index, (point, filesystem) in enumerate(entries[:room]):
+            buffer[index].f_mntonname = point.encode()
+            buffer[index].f_fstypename = filesystem.encode()
+        return min(len(entries), room)
+
+    return getfsstat
+
+
+def test_a_network_mount_the_kernel_reports_is_refused_without_a_process(monkeypatch):
+    entries = [
+        ("/", "apfs"),
+        ("/Volumes/Team Share", "nfs"),
+        ("/Volumes/Team Share/local", "apfs"),
+    ]
+    monkeypatch.setattr(reliable_memory, "_platform_system", lambda: "Darwin")
+    monkeypatch.setattr(reliable_memory, "_read_posix_mount_data", lambda: ("", True))
+    monkeypatch.setattr(reliable_memory, "_darwin_getfsstat", lambda: _kernel_mounts(entries))
+    monkeypatch.setattr(
+        reliable_memory, "_query_darwin_mounts", lambda: pytest.fail("a process was started")
+    )
+    monkeypatch.setattr(type(Path("/")), "resolve", lambda self, *, strict=False: self)
+
+    assert reliable_memory._known_network_path(Path("/Volumes/Team Share/state")) is True
+    assert reliable_memory._known_network_path(Path("/Volumes/Team Share/local/state")) is False
+
+
+def test_a_mount_added_between_the_count_and_the_read_is_not_lost(monkeypatch):
+    entries = [(f"/Volumes/{index}", "apfs") for index in range(40)] + [("/Volumes/late", "smbfs")]
+    grown = _kernel_mounts(entries)
+    monkeypatch.setattr(
+        reliable_memory,
+        "_darwin_getfsstat",
+        lambda: lambda buffer, size, flags: 1 if buffer is None else grown(buffer, size, flags),
+    )
+
+    assert reliable_memory._native_darwin_mounts() == entries
+
+
+@pytest.mark.parametrize("answer", [-1, 0])
+def test_a_kernel_that_does_not_answer_falls_back_to_the_mount_command(monkeypatch, answer):
+    monkeypatch.setattr(reliable_memory, "_platform_system", lambda: "Darwin")
+    monkeypatch.setattr(reliable_memory, "_read_posix_mount_data", lambda: ("", True))
+    monkeypatch.setattr(reliable_memory, "_darwin_getfsstat", lambda: lambda *_args: answer)
+    monkeypatch.setattr(
+        reliable_memory, "_query_darwin_mounts", lambda: "server:/x on /Volumes/X (nfs, nodev)"
+    )
+
+    assert reliable_memory._posix_mount_table() == [("/Volumes/X", "nfs")]
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="reads the macOS mount table")
+def test_the_kernel_and_the_mount_command_report_the_same_table():
+    parsed = reliable_memory._parse_darwin_mounts(reliable_memory._query_darwin_mounts())
+
+    assert sorted(reliable_memory._native_darwin_mounts()) == sorted(parsed)
 
 
 def test_owner_permission_errors_are_not_suppressed(tmp_path, monkeypatch):
@@ -831,3 +900,86 @@ def test_a_malformed_recorded_identity_is_never_the_same_file():
 
     assert not reliable_memory.same_runtime_file(None, current)
     assert not reliable_memory.same_runtime_file({"file_id": "ino:2406628"}, current)
+
+
+def _settled_database(path):
+    with contextlib.closing(sqlite3.connect(path)) as database, database:
+        database.execute("CREATE TABLE parent(id INTEGER PRIMARY KEY)")
+        database.execute("CREATE TABLE child(parent REFERENCES parent(id))")
+    _wait_until_settled()
+
+
+def _wait_until_settled():
+    time.sleep(3 * reliable_memory._SETTLED_FILE_NS / 1e9)
+
+
+def _checked(path):
+    """The verdict, and whether SQLite was asked to read the whole file for it."""
+    statements = []
+    with contextlib.closing(sqlite3.connect(path)) as database:
+        database.set_trace_callback(statements.append)
+        sound = reliable_memory.database_structure_sound(database)
+    return sound, "PRAGMA integrity_check" in statements
+
+
+@pytest.mark.skipif(os.name == "nt", reason="no change time to key the answer by")
+def test_a_sound_database_is_read_whole_once_until_it_changes(tmp_path):
+    path = tmp_path / "ledger.sqlite3"
+    _settled_database(path)
+
+    assert _checked(path) == (True, True)
+    assert _checked(path) == (True, False)
+
+    with contextlib.closing(sqlite3.connect(path)) as database, database:
+        database.execute("INSERT INTO parent VALUES (1)")
+    _wait_until_settled()
+    assert _checked(path) == (True, True)
+
+
+def test_a_fault_written_after_a_sound_answer_is_found_and_never_remembered(tmp_path):
+    path = tmp_path / "ledger.sqlite3"
+    _settled_database(path)
+    assert _checked(path)[0] is True
+
+    with contextlib.closing(sqlite3.connect(path)) as database, database:
+        database.execute("INSERT INTO child VALUES (404)")
+    _wait_until_settled()
+
+    assert _checked(path) == (False, True)
+    assert _checked(path) == (False, True)
+
+
+def test_damaged_pages_under_a_kept_mtime_are_found(tmp_path):
+    path = tmp_path / "ledger.sqlite3"
+    _settled_database(path)
+    before = path.stat()
+    assert _checked(path)[0] is True
+
+    content = bytearray(path.read_bytes())
+    content[4096:4196] = b"\xff" * 100
+    path.write_bytes(content)
+    os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+    _wait_until_settled()
+
+    with pytest.raises(sqlite3.DatabaseError, match="malformed"):
+        _checked(path)
+
+
+def test_a_database_written_a_moment_ago_is_not_remembered(tmp_path, monkeypatch):
+    path = tmp_path / "ledger.sqlite3"
+    _settled_database(path)
+    monkeypatch.setattr(reliable_memory, "_SETTLED_FILE_NS", 3_600 * 10**9)
+
+    assert _checked(path) == (True, True)
+    assert _checked(path) == (True, True)
+
+
+def test_a_fault_not_yet_committed_is_not_hidden_by_an_earlier_answer(tmp_path):
+    path = tmp_path / "ledger.sqlite3"
+    _settled_database(path)
+    assert _checked(path)[0] is True
+
+    with contextlib.closing(sqlite3.connect(path)) as database:
+        database.execute("INSERT INTO child VALUES (404)")
+
+        assert reliable_memory.database_structure_sound(database) is False

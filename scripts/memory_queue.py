@@ -41,6 +41,7 @@ from reliable_memory import (
     _set_owner_only,
     begin_immediate,
     canonical_json_bytes,
+    database_structure_sound,
     fsync_directory,
     fsync_file,
     open_operational_db,
@@ -2192,10 +2193,7 @@ def _queue_v3_payload_violations(database: sqlite3.Connection) -> int:
 
 def _queue_v3_structure_sound(database: sqlite3.Connection) -> bool:
     """Whether SQLite itself reports the file and its references intact."""
-    integrity = database.execute("PRAGMA integrity_check").fetchall()
-    if len(integrity) != 1 or integrity[0][0] != "ok":
-        return False
-    return not database.execute("PRAGMA foreign_key_check").fetchall()
+    return database_structure_sound(database)
 
 
 def _queue_v3_invariants_hold(database: sqlite3.Connection) -> bool:
