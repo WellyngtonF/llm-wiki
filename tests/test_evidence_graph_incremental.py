@@ -772,3 +772,31 @@ def test_a_parent_the_builder_cannot_read_is_rebuilt_in_full(tmp_path, monkeypat
     result = _build(catalog, "gen-2", files, extractor, parent="gen-1")
 
     assert (result.reused_sources, result.rebuilt_sources, extractor.calls) == ((), ("one",), ["one"])
+
+
+def test_sparse_reuse_across_batches_preserves_record_order():
+    import sqlite3
+    from contextlib import closing
+
+    import evidence_graph_builder as builder
+
+    with closing(sqlite3.connect(":memory:")) as database:
+        database.row_factory = sqlite3.Row
+        database.execute("CREATE TABLE evidence (evidence_id TEXT PRIMARY KEY)")
+        ids = [f"ev-{i}" for i in range(1100)]
+        database.executemany("INSERT INTO evidence VALUES (?)", [(i,) for i in ids])
+        wanted = set(ids[::2])
+        loaded = {}
+        builder._load_collection_records(database, "evidence", wanted, loaded, None, None)
+        assert list(loaded) == sorted(wanted)
+        assert all(row == {"evidence_id": key} for key, row in loaded.items())
+
+
+def test_dependency_prefix_keeps_full_total_and_tuple_order(monkeypatch):
+    import evidence_graph_builder as builder
+
+    monkeypatch.setattr(builder, "MAX_INLINE_RECORD_DEPENDENCY_ROWS", 2)
+    ownership = {("nodes", "a"): {"s"}, ("evidence", "z"): {"s"}, ("evidence", "b"): {"s"}}
+    rows, total = builder._record_dependency_rows(ownership, {"s": {"source_dependencies": []}}, {"s"})
+    assert total == 3
+    assert [(row["collection"], row["record_id"]) for row in rows] == sorted(ownership)[:2]
