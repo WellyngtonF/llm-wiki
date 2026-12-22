@@ -71,6 +71,9 @@ _LONG_LEASE_ROLES = frozenset(
     {"queue-worker", "compile", "nightly", "weekly", "queue-operator", "repair"}
 )
 _MARKER_ROLES = frozenset({"compile", "nightly", "weekly"})
+# Owners whose whole work happens inside their own process, so nothing they
+# started can outlive them. ADR 0023.
+_IN_PROCESS_ROLES = frozenset({"capture", "markdown-writer", "project"})
 _COORDINATOR_CONTRACT = OperationalDatabaseContract(application_id=0x4C575433)
 _COORDINATOR_CANDIDATE = "markdown-transactions-v3.candidate.sqlite3"
 _MAX_MARKER_BYTES = 4096
@@ -518,6 +521,11 @@ def _row_process(row: sqlite3.Row) -> ProcessIdentity:
     )
 
 
+def _canonical_role(row: sqlite3.Row) -> object:
+    """The registry role behind this row: a projection names it beside its own."""
+    return row["canonical_role" if "canonical_role" in row.keys() else "role"]
+
+
 def _require_lease_epoch(epoch: object) -> None:
     if not _is_plain_int(epoch) or epoch < 1:
         raise ValueError("lease epoch must be positive")
@@ -651,7 +659,7 @@ def _delete_owner_projections(database: sqlite3.Connection, row: sqlite3.Row) ->
     """Remove the rows that exist only because this dead owner existed.
 
     Called only from the reclaim path, so the caller has already proved the
-    lease expired and the process is gone. Every statement is scoped by the
+    owner dead. Every statement is scoped by the
     owner's whole fencing tuple, so it can reach nothing but rows naming this
     owner; a live owner's projection does not match and is not touched.
     """
@@ -743,7 +751,7 @@ class OwnershipRegistry:
     def _retire_dead_marker(self, row: sqlite3.Row) -> None:
         """Remove a dead owner's marker only while it is still exactly its own.
 
-        The proof of death is the lease and the OS, never this file. A marker
+        The proof of death is the registry's, never this file. A marker
         that is gone, or that someone else has published at the same path
         since, is left alone and does not stand in the way of the reclaim.
         """
@@ -792,13 +800,26 @@ class OwnershipRegistry:
         if result.rowcount != 1:
             raise OperationalOwnershipError("owner_fence_lost")
 
-    def _expired_owner_is_dead(self, row: sqlite3.Row, now: datetime) -> bool:
-        """Both halves of the reclaim proof: the lease lapsed and the OS agrees."""
-        if _parse_timestamp(row["expires_at"]) > now:
-            return False
+    def _owner_is_provably_dead(self, row: sqlite3.Row, now: datetime) -> bool:
+        """The reclaim proof: the OS says the process is gone.
+
+        An unexpired lease still refuses, except for the owners ADR 0023 names.
+        """
         identity = _row_process(row)
         _validate_process(identity)
+        if _parse_timestamp(row["expires_at"]) > now:
+            return self._died_inside_its_lease(row, identity)
         return self._probed_state(identity) == "dead"
+
+    def _died_inside_its_lease(
+        self, row: sqlite3.Row, identity: ProcessIdentity
+    ) -> bool:
+        """Doubt is an ordinary live lease here, so a waiter keeps waiting."""
+        if _canonical_role(row) not in _IN_PROCESS_ROLES:
+            return False
+        if not process_liveness.absence_proves_death(identity.start_identity):
+            return False
+        return self._process_probe(identity) == "dead"
 
     def _probed_state(self, identity: ProcessIdentity) -> ProcessState:
         """Anything the probe cannot settle refuses closed, by name."""
@@ -813,7 +834,7 @@ class OwnershipRegistry:
         The single definition of the proof, so a projection living in another
         database asks this question instead of growing a second answer to it.
         """
-        return self._expired_owner_is_dead(row, _as_utc(self._clock()))
+        return self._owner_is_provably_dead(row, _as_utc(self._clock()))
 
     def reclaim_dead_marker_owner(
         self, role: OwnerRole, *, scope: str, relative_path: str
@@ -980,7 +1001,7 @@ class OwnershipRegistry:
         refusal: str,
     ) -> None:
         """Take over a provably dead owner, or refuse by name — doubt refuses."""
-        if not self._expired_owner_is_dead(row, now):
+        if not self._owner_is_provably_dead(row, now):
             raise OperationalOwnershipError(refusal)
         self._retire_dead_marker(row)
         _delete_owner_projections(database, row)

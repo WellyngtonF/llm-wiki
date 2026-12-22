@@ -369,6 +369,23 @@ def process_start_identity(pid: int) -> str | None:
     return globals()[probe](pid)
 
 
+# macOS and Windows keep one process table for the whole machine. Linux does not:
+# a container has its own PID numbers and shares the host's boot id, so from
+# outside it a running owner looks gone.
+_ONE_PROCESS_TABLE = {"Darwin": "darwin:", "Windows": "windows:"}
+
+
+def absence_proves_death(start_identity: str) -> bool:
+    """Whether a `dead` answer about this owner needs no lapsed lease beside it.
+
+    Only for an owner recorded by the system that is asking, and only where every
+    process is visible under the number it recorded.
+    Decision: docs/adr/0023-a-dead-writer-frees-its-lock-at-once.md
+    """
+    prefix = _ONE_PROCESS_TABLE.get(_platform_system())
+    return prefix is not None and start_identity.startswith(prefix)
+
+
 def owner_alive(pid: object, start_identity: str | None = None) -> bool:
     """Whether the process that took a lock still holds it; doubt says yes.
 

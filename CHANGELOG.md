@@ -99,6 +99,12 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- **A hook killed while it wrote no longer stops the others for 30 seconds** (ADR 0023).
+  The lock of a dead writer was free only when its lease ran out, and no other hook lives
+  that long. On macOS and Windows the next writer now takes it at once and finishes the
+  dead one's write: 0.16 s instead of 30 s, with nothing lost in between. Linux, the
+  nightly, the compile and the queue keep the previous rule.
+
 - **A busy machine no longer leaves the vault's write gate held by a dead hook.** A tool or
   prompt breadcrumb counted its 3 s from the start of its append, so a slow hook could begin
   a write just before its host cancelled it. The gate then stayed held for up to 30 s, and

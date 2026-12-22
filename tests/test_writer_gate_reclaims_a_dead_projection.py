@@ -117,7 +117,7 @@ def test_a_live_holder_is_refused_by_name_not_by_integrity_error(
 def test_an_unexpired_dead_row_is_not_reclaimed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Both halves of the proof are required; a live lease is not ours to take."""
+    """An owner this system did not record keeps its lease; ADR 0023 has the others."""
     coordinator = _wedge(tmp_path, monkeypatch, dead=True)
 
     with pytest.raises(TimeoutError):

@@ -355,7 +355,8 @@ and LSP use `maintenance_owners` in `markdown-transactions-v3.sqlite3` as the
 canonical admission registry. Queue workers project the same token and epoch into
 `queue_ownership` in `queue-v3.sqlite3`; the active database count remains two.
 Expiry permits takeover only with positive process-death proof; unknown liveness
-blocks.
+blocks. On macOS and Windows a dead capture, project or Markdown writer is taken over
+before its lease expires (ADR 0023).
 Since 2026-09-10 the nightly and weekly passes take the `nightly`/`weekly`
 lease through the adopted coordinator's registry (`acquire_scheduled_owner`),
 refresh it with a heartbeat, stop between steps when the fence is lost, and
