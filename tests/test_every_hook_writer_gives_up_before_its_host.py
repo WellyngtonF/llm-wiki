@@ -106,3 +106,47 @@ def test_the_session_end_tag_is_given_the_lifecycle_budget(monkeypatch, tmp_path
     session_end_project_tag._append_entry(tmp_path / "2026-09-17.md", "## entry\n")
 
     assert 0 < seen[0] <= daily_log_append.LIFECYCLE_APPEND_BUDGET_SECONDS
+
+
+def test_a_hook_that_started_late_gives_its_breadcrumb_only_the_time_left(monkeypatch):
+    import post_tool_capture
+
+    seen: list[float] = []
+    monkeypatch.setattr(
+        "daily_log_append.append_daily",
+        lambda *_a, deadline=math.inf, **_k: seen.append(deadline),
+    )
+    args = integration_adapter._parser().parse_args(
+        ["--source", "claude", "--event", "post_tool_use", "--delegate", "post_tool_capture.py"]
+    )
+    envelope = integration_adapter.normalize_event("claude", "post_tool_use", {"event_id": "one"})
+    monkeypatch.setattr(
+        integration_adapter,
+        "_run_own_delegate",
+        lambda *_a, **_k: post_tool_capture._append_tool_tag("slug", "session", "Bash", "ls"),
+    )
+    started = time.monotonic() - 2.0
+
+    integration_adapter._dispatch_cli_event(args, envelope, started)
+    post_tool_capture._append_tool_tag("slug", "session", "Bash", "ls")
+
+    last_start = (
+        integration_adapter.hook_deadline("post_tool_use", started)
+        - integration_adapter.BREADCRUMB_WRITE_SECONDS
+    )
+    assert seen[0] == last_start
+    # Outside a hook the budget is the append's own again.
+    assert _remaining(seen[1]) > daily_log_append.BREADCRUMB_APPEND_BUDGET_SECONDS - 1
+
+
+def test_the_hook_clock_starts_before_the_heavy_imports(monkeypatch):
+    import runpy
+
+    script = REPOSITORY / "scripts/integration_adapter.py"
+    source = script.read_text(encoding="utf-8")
+
+    assert source.index("from hook_clock import") < source.index("from markdown_transaction")
+    monkeypatch.setattr(sys, "argv", [str(script), "--help"])
+    with pytest.raises(SystemExit) as answer:
+        runpy.run_path(str(script), run_name="__main__")
+    assert answer.value.code == 0

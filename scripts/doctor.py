@@ -4984,6 +4984,9 @@ CONTENTION_MESSAGES = (
     # contention were this, three seconds apart, while checkpoints kept
     # committing.
     "Could not acquire state lock",
+    # A checkpoint that waited for the gate or its project's lease stays pending too.
+    "timed out waiting for the global Markdown writer gate",
+    "is leased by another invocation",
 )
 
 

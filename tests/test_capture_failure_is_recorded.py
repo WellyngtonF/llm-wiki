@@ -30,7 +30,7 @@ class _Recorder:
 
 
 def _run_failing_session_end(monkeypatch, error):
-    def explode(_args):
+    def explode(*_args):
         raise error
 
     monkeypatch.setattr(integration_adapter, "_run_cli_event", explode)

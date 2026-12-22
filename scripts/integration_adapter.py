@@ -23,6 +23,8 @@ from types import MappingProxyType
 from typing import Any
 
 from event_envelope import EventEnvelope, build_event_envelope
+from hook_clock import LOADED_AT
+from markdown_transaction import WriterGateTimeout
 from maybe_compile import spawn_compile_if_idle
 from memory_state import (
     MAX_CAPTURE_INTENT_BYTES,
@@ -36,6 +38,7 @@ from project_journal import (
     SESSION_START_RECOVERY_SECONDS,
     CheckpointDecision,
     CheckpointReducer,
+    ProjectLeaseBusy,
     recover_project_handoff,
 )
 from reliable_memory import recent_check_is_enough, shared_operational_connections
@@ -96,6 +99,8 @@ HOOK_HOST_SECONDS = MappingProxyType(
 HOOK_EXIT_ROOM_SECONDS = 1.5
 # The longest project checkpoint transaction on the owner's vault on 2026-09-26: 1.74 s.
 CHECKPOINT_WRITE_SECONDS = 2.0
+# Nine in ten breadcrumb transactions on the owner's vault take under 0.3 s.
+BREADCRUMB_WRITE_SECONDS = 0.5
 
 
 def hook_deadline(event_type: str, started: float) -> float:
@@ -2175,7 +2180,8 @@ def _checkpoint_log_kind(error: BaseException) -> str:
     """
     from capture_diagnostics import is_contention
 
-    if is_contention(error):
+    # Both leave the event in `project_checkpoint_pending` for the next drain.
+    if is_contention(error) or isinstance(error, (WriterGateTimeout, ProjectLeaseBusy)):
         return "project checkpoint contention"
     return "project checkpoint"
 
@@ -3837,12 +3843,15 @@ def _dispatch_cli_event(
 ) -> dict[str, object] | None:
     if envelope is None:
         return None
+    from daily_log_append import no_append_after
+
     started = time.monotonic() if started is None else started
     deadline = hook_deadline(envelope.event_type, started)
-    if args.delegate and args.delegate != CAPTURE_DELEGATES.get(envelope.event_type):
-        _run_own_delegate(args, envelope, deadline)
-        return None
-    result = ingest_event(envelope, deadline=deadline)
+    with no_append_after(deadline - BREADCRUMB_WRITE_SECONDS):
+        if args.delegate and args.delegate != CAPTURE_DELEGATES.get(envelope.event_type):
+            _run_own_delegate(args, envelope, deadline)
+            return None
+        result = ingest_event(envelope, deadline=deadline)
     return _legacy_output(args.source, envelope.event_type, result)
 
 
@@ -3870,8 +3879,10 @@ def _require_named_event(args: argparse.Namespace) -> None:
         raise ValueError("invalid integration event")
 
 
-def _run_cli_event(args: argparse.Namespace) -> dict[str, object] | None:
-    started = time.monotonic()
+def _run_cli_event(
+    args: argparse.Namespace, started: float | None = None
+) -> dict[str, object] | None:
+    started = time.monotonic() if started is None else started
     _require_named_event(args)
     if _is_memory_automation():
         return None
@@ -3955,7 +3966,7 @@ def _record_cli_capture_failure(
         pass
 
 
-def main(argv: Sequence[str] | None = None) -> int:
+def main(argv: Sequence[str] | None = None, *, started: float | None = None) -> int:
     """Host-safe CLI: invalid input and capture failures never escape."""
     output: dict[str, object] | None = None
     # `--help` and a malformed argv raise before `args` exists, and the handler
@@ -3969,7 +3980,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             with recent_check_is_enough():
                 return mode(args)
         with shared_operational_connections(), recent_check_is_enough():
-            output = _run_cli_event(args)
+            output = _run_cli_event(args, started)
     except (Exception, SystemExit) as error:  # noqa: BLE001
         _record_cli_capture_failure(args, error)
         # The reason on the hook's own stderr, not only in the failure log:
@@ -3983,4 +3994,4 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(main(started=LOADED_AT))

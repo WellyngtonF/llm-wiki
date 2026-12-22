@@ -56,6 +56,32 @@ def test_a_state_lock_timeout_is_contention_too():
     )
 
 
+def test_a_checkpoint_that_waited_for_the_gate_or_its_lease_is_contention():
+    """Both leave the event in project_checkpoint_pending for the next drain."""
+    from markdown_transaction import WriterGateTimeout
+    from project_journal import ProjectLeaseBusy
+
+    errors = (
+        WriterGateTimeout("timed out waiting for the global Markdown writer gate"),
+        ProjectLeaseBusy("project 'demo' is leased by another invocation"),
+    )
+    written = [
+        f"[2026-09-07T15:53:56] project checkpoint: {type(error).__name__}: {error}"
+        for error in errors
+    ]
+
+    assert {integration_adapter._checkpoint_log_kind(error) for error in errors} == {
+        "project checkpoint contention"
+    }
+    assert doctor._hook_error_kinds(doctor._hook_error_records(written)) == {
+        "project checkpoint contention": 2
+    }
+
+
+def test_another_timeout_keeps_the_plain_name():
+    assert integration_adapter._checkpoint_log_kind(TimeoutError("x")) == "project checkpoint"
+
+
 def test_an_ownership_refusal_that_is_not_a_race_keeps_the_plain_name():
     from operational_ownership import OperationalOwnershipError
 

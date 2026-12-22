@@ -18,7 +18,9 @@ import json
 import os
 import sys
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
@@ -39,11 +41,26 @@ from secret_redact import redact_secrets  # noqa: E402
 # `docs/research/2026-09-17-every-hook-writer-gives-up-before-its-host-does.md`.
 BREADCRUMB_APPEND_BUDGET_SECONDS = 3.0
 LIFECYCLE_APPEND_BUDGET_SECONDS = 7.0
+# A budget alone starts when the append starts, however late that is in the hook.
+_HOOK_LAST_START: ContextVar[float] = ContextVar("hook_last_start", default=float("inf"))
+
+
+@contextmanager
+def no_append_after(last_start: float) -> Iterator[None]:
+    """Inside, no append budget reaches past `last_start`, a monotonic instant.
+
+    See `docs/research/2026-12-22-a-breadcrumb-counts-from-the-start-of-its-hook.md`.
+    """
+    token = _HOOK_LAST_START.set(last_start)
+    try:
+        yield
+    finally:
+        _HOOK_LAST_START.reset(token)
 
 
 def append_deadline(budget_seconds: float) -> float:
     """The monotonic instant a hook's append stops trying."""
-    return time.monotonic() + budget_seconds
+    return min(time.monotonic() + budget_seconds, _HOOK_LAST_START.get())
 
 
 def locked_append(

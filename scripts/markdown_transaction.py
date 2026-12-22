@@ -1756,6 +1756,10 @@ class OperationBoundElsewhereError(ValueError):
     """Another request already owns this operation id; the event is retried."""
 
 
+class WriterGateTimeout(TimeoutError):
+    """Another writer held the global gate for the whole wait."""
+
+
 class TransactionFailure(RuntimeError):
     """An apply failure with a stable machine-readable disposition."""
 
@@ -2573,7 +2577,7 @@ def _retry_gate_or_fail(
         raise exc
     delay = _writer_retry_delay(attempt, deadline)
     if delay <= 0:
-        raise TimeoutError(
+        raise WriterGateTimeout(
             "timed out waiting for the global Markdown writer gate"
         ) from exc
     time.sleep(delay)
@@ -7836,7 +7840,7 @@ class MarkdownCoordinator:
             if fencing_epoch is not None:
                 return fencing_epoch
             if time.monotonic() >= deadline:
-                raise TimeoutError(
+                raise WriterGateTimeout(
                     "timed out waiting for the global Markdown writer gate"
                 )
             time.sleep(0.01)
@@ -7943,7 +7947,7 @@ class MarkdownCoordinator:
                     raise
                 delay = _writer_retry_delay(attempt, deadline)
                 if delay <= 0:
-                    raise TimeoutError(
+                    raise WriterGateTimeout(
                         "timed out waiting for the global Markdown writer gate"
                     ) from exc
                 time.sleep(delay)
