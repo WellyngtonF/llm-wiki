@@ -4990,10 +4990,9 @@ def _reclaim_dead_queue_projections(
     """Take over the projections a dead owner left in this database.
 
     The projection lives here, not in the coordinator, so no reclaim on that
-    side can ever reach it: it needs the same consultation, on the same proof
-    — expired lease plus a process the OS says is gone — which is why the
-    answer comes from the registry rather than from a second rule written
-    here. A live or unprovable owner still refuses by name. The registry is
+    side can ever reach it: it needs the same consultation, on the same proof,
+    which is why the answer comes from the registry rather than from a second
+    rule written here. A live or unprovable owner still refuses by name. The registry is
     resolved by the caller, before this database's write transaction opens, so
     the two databases are never locked in the reverse of the usual order.
     """

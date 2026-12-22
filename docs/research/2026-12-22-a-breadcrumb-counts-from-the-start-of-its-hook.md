@@ -60,3 +60,5 @@ A last start 0 s or 1 s before the deadline also held no gate. At 0 s more hooks
 A hook killed for another reason still holds the gate until its lease lapses. Reclaiming at
 once from a process that is provably dead changes the proof rule every actor shares, so it
 still needs its own decision.
+
+That decision came the same day: `docs/adr/0023-a-dead-writer-frees-its-lock-at-once.md`.

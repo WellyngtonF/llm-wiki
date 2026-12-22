@@ -2088,6 +2088,8 @@ class ProjectStore:
         ).fetchone()
         if row is None or _parse_timestamp(row["expires_at"]) <= now:
             return None
+        if token is None and registry.reclaimable_dead_owner(row):
+            return None
         _require_lease_holder(row, owner, token, slug)
         canonical = registry._heartbeat_in_transaction(
             database, self._canonical_owner_lease(database, slug)

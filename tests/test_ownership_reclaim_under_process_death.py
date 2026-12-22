@@ -6,7 +6,8 @@ capture-processing outage because reclaim removed the owner row and nothing else
 
 The contract these tests hold to is the existing one, unweakened: a row is
 reclaimable only when its lease has expired **and** the OS says its process is
-gone. A live owner, or one whose liveness cannot be established, is still
+gone. (Since ADR 0023 some dead owners do not wait for the expiry; the identity
+used here is of no known system, so it keeps the general rule.) A live owner, or one whose liveness cannot be established, is still
 refused by name. See `docs/research/2026-08-28-ownership-reclaim-under-process-death.md`.
 
 The dead process here is real, not simulated by a probe: the owner row names
@@ -234,7 +235,7 @@ def _expire_if(database_path: Path, expired: bool) -> None:
 def test_a_row_this_actor_cannot_prove_dead_still_refuses_by_name(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, expired: bool, dead: bool
 ) -> None:
-    """Both halves of the proof are still required; doubt refuses closed."""
+    """Both halves of the general proof are still required; doubt refuses closed."""
     _coordinator(tmp_path)
     registry = ownership.OwnershipRegistry(tmp_path)
     _acquire_conflicting_row(registry, monkeypatch, dead=dead)
