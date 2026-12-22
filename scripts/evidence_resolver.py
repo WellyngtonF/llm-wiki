@@ -7,6 +7,7 @@ import json
 import os
 import re
 import stat
+import threading
 from collections import OrderedDict
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
@@ -1268,17 +1269,93 @@ def _hash_slices(
 # against the whole digest before it is returned.
 _SLICE_KEY_BYTES = 16
 
+
+class _DaySlices:
+    """The slices a part search could find in one day, hashed as they are needed.
+
+    A citation says where in its part the cited block lies, and the day says where
+    that block is now, so the part can only have begun at one or two of the starts.
+    Those are hashed first and the rest only when they hold no answer: a lint of
+    this vault hashed 5.6 million slices to find 2 276 parts (2026-12-22).
+    """
+
+    def __init__(self, content: bytes):
+        self._content = content
+        self._index: dict[bytes, int] = {}
+        self._known = _slice_ends(content, _slice_offsets(content))
+        # Historical citations may name a marker-based part that is now split at
+        # capture headings. Both layouts still require an exact historical hash.
+        self._starts = {start for start, _end in (
+            *_marker_part_bounds(content), *_daily_part_bounds(content)
+        )}
+        self._whole: list[tuple[int, int | None]] = [(at, None) for at in sorted(self._starts)]
+        self._finer: list[tuple[int, int | None]] | None = None
+        self._lock = threading.Lock()
+
+    def find(self, key: bytes, likely: Callable[[int], bool]) -> int | None:
+        with self._lock:
+            found = self._index.get(key)
+            for wanted in (likely, _any_start):
+                if found is None:
+                    found = self._search(self._whole, key, wanted)
+                if found is None:
+                    found = self._search(self._finer_scans(), key, wanted)
+            return found
+
+    def _finer_scans(self) -> list[tuple[int, int | None]]:
+        if self._finer is None:
+            self._finer = list(_finer_piece_scans(self._content, self._starts))
+        return self._finer
+
+    def _search(
+        self,
+        waiting: list[tuple[int, int | None]],
+        key: bytes,
+        wanted: Callable[[int], bool],
+    ) -> int | None:
+        for scan in [scan for scan in waiting if wanted(scan[0])]:
+            start, stop = scan
+            _hash_slices(self._content, start, self._index, known=self._known, stop=stop)
+            waiting.remove(scan)
+            if key in self._index:
+                return self._index[key]
+        return None
+
+
+def _any_start(_start: int) -> bool:
+    return True
+
+
+def _no_start(_start: int) -> bool:
+    return False
+
+
+def _likely_starts(
+    content: bytes, content_hash: str, cited: tuple[str, int] | None
+) -> Callable[[int], bool]:
+    """Whether a part beginning at a start would hold the cited block where it says."""
+    if cited is None:
+        return _no_start
+    block_id, offset = cited
+    try:
+        entries = _source_entries(content, content_hash)
+    except EvidenceResolutionError:
+        return _no_start
+    spans = [(start, end) for name, start, end in entries if name == block_id]
+    return lambda start: any(first <= start + offset < last for first, last in spans)
+
+
 # Every slice a part search could find in one day, keyed by the day's own hash.
 # Measured 2026-12-08: a lint resolved 1 926 distinct parts, each search
 # rehashing the slices of up to 43 starts, and spent 107 of its 116 s there;
 # indexing the 79 days once costs 2 s. Callers that resolve a day's citations
 # together (the lint does) build each day's index once; two days are kept so a
 # caller alternating between two days does not rebuild either.
-_SLICE_INDEX: OrderedDict[str, dict[bytes, int]] = OrderedDict()
+_SLICE_INDEX: OrderedDict[str, _DaySlices] = OrderedDict()
 _SLICE_INDEX_DAYS = 2
 
 
-def _slice_index(content: bytes, content_hash: str) -> dict[bytes, int]:
+def _slice_index(content: bytes, content_hash: str) -> _DaySlices:
     index = _SLICE_INDEX.get(content_hash)
     if index is not None:
         _SLICE_INDEX.move_to_end(content_hash)
@@ -1290,20 +1367,9 @@ def _slice_index(content: bytes, content_hash: str) -> dict[bytes, int]:
     return index
 
 
-def _index_slices(content: bytes) -> dict[bytes, int]:
+def _index_slices(content: bytes) -> _DaySlices:
     """Every entry-aligned slice starting where a part of this day starts."""
-    index: dict[bytes, int] = {}
-    # Historical citations may name a marker-based part that is now split at
-    # capture headings. Both layouts still require an exact historical hash.
-    starts = sorted({start for start, _end in (
-        *_marker_part_bounds(content), *_daily_part_bounds(content)
-    )})
-    known = _slice_ends(content, _slice_offsets(content))
-    for start in starts:
-        _hash_slices(content, start, index, known=known)
-    for start, stop in _finer_piece_scans(content, set(starts)):
-        _hash_slices(content, start, index, known=known, stop=stop)
-    return index
+    return _DaySlices(content)
 
 
 # Answers of `compile_part_slice`, keyed by the day's own hash and the part's.
@@ -1316,11 +1382,17 @@ _PART_SLICE_MEMO_ENTRIES = 4096
 
 
 def compile_part_slice(
-    content: bytes, digest: str, *, content_hash: str | None = None
+    content: bytes,
+    digest: str,
+    *,
+    content_hash: str | None = None,
+    cited: tuple[str, int] | None = None,
 ) -> bytes | None:
     """The exact bytes one compile part held, in a day that has grown since.
 
-    `content_hash` is for a caller that already hashed this day.
+    `content_hash` is for a caller that already hashed this day. `cited` is a
+    block id and an offset in the part that falls inside it: it only orders the
+    search, never narrows it.
     """
     content_hash = content_hash or sha256_bytes(content)
     key = (content_hash, digest)
@@ -1328,7 +1400,7 @@ def compile_part_slice(
         _PART_SLICE_MEMO.move_to_end(key)
         bounds = _PART_SLICE_MEMO[key]
     else:
-        bounds = _part_slice_bounds(content, digest, content_hash)
+        bounds = _part_slice_bounds(content, digest, content_hash, cited)
         _PART_SLICE_MEMO[key] = bounds
         if len(_PART_SLICE_MEMO) > _PART_SLICE_MEMO_ENTRIES:
             _PART_SLICE_MEMO.popitem(last=False)
@@ -1336,7 +1408,7 @@ def compile_part_slice(
 
 
 def _part_slice_bounds(
-    content: bytes, digest: str, content_hash: str
+    content: bytes, digest: str, content_hash: str, cited: tuple[str, int] | None = None
 ) -> tuple[int, int] | None:
     """Where the part `compile_part_slice` looks for lies in this day.
 
@@ -1353,7 +1425,8 @@ def _part_slice_bounds(
         key = bytes.fromhex(digest)[:_SLICE_KEY_BYTES]
     except ValueError:
         return None
-    packed = _slice_index(content, content_hash).get(key)
+    likely = _likely_starts(content, content_hash, cited)
+    packed = _slice_index(content, content_hash).find(key, likely)
     if packed is None:
         return None
     start, end = packed >> 32, packed & 0xFFFFFFFF
@@ -1437,7 +1510,12 @@ class EvidenceResolver:
     ):
         if content_hash == ref.source_sha256:
             return self._slice(ref, content, flat, "flat")
-        part = compile_part_slice(content, ref.source_sha256, content_hash=content_hash)
+        part = compile_part_slice(
+            content,
+            ref.source_sha256,
+            content_hash=content_hash,
+            cited=(ref.block_id, ref.byte_start),
+        )
         if part is None:
             raise EvidenceResolutionError("flat daily source hash mismatch")
         return self._slice(ref, part, flat, "flat-part")
