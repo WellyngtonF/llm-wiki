@@ -22,6 +22,7 @@ import threading
 import time
 import unicodedata
 import uuid
+from collections import OrderedDict
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from ctypes import wintypes
 from dataclasses import dataclass
@@ -2264,14 +2265,56 @@ def _compressed_image(content: bytes) -> bytes:
     return lzma.compress(content, preset=IMAGE_COMPRESSION_PRESET)
 
 
-def _image_bytes(path: Path) -> bytes:
-    """One staged image as the bytes it stands for, compressed or not."""
-    import lzma
+class _InflatedImages:
+    """The last few images inflated, found by their whole compressed bytes.
 
+    One transaction verifies each of its images several times: 18 inflations for
+    6 images in one hook, a quarter of what the hook cost.
+    """
+
+    MOST_BYTES = 8 * 1024 * 1024
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._images: OrderedDict[bytes, bytes] = OrderedDict()
+        self._held = 0
+
+    def content_of(self, raw: bytes) -> bytes:
+        with self._lock:
+            content = self._images.get(raw)
+            if content is not None:
+                self._images.move_to_end(raw)
+                return content
+        import lzma
+
+        content = lzma.decompress(raw)
+        self._keep(raw, content)
+        return content
+
+    def _keep(self, raw: bytes, content: bytes) -> None:
+        with self._lock:
+            if raw in self._images:
+                return
+            self._images[raw] = content
+            self._held += len(raw) + len(content)
+            while self._held > self.MOST_BYTES:
+                gone, inflated = self._images.popitem(last=False)
+                self._held -= len(gone) + len(inflated)
+
+
+_INFLATED = _InflatedImages()
+
+
+def _image_bytes(path: Path) -> bytes:
+    """One staged image as the bytes it stands for, compressed or not.
+
+    The file is read every time, so a changed artifact is still caught; only
+    inflating the same compressed bytes again is saved.
+    """
     raw = path.read_bytes()
     if not raw.startswith(_LZMA_MAGIC):
         return raw
-    return lzma.decompress(raw)
+    return _INFLATED.content_of(raw)
 
 
 def staged_image_content(raw: bytes, max_bytes: int) -> bytes:

@@ -533,8 +533,9 @@ def _ordered_stopped(
     return sorted(values, key=lambda record: str(record.get(key, "")))
 
 
-# Enough for the pages one code index touches while it is written.
-_WRITE_CACHE_KIB = 64 * 1024
+# A larger cache does not write a code index any sooner: 64 MB took the same
+# 11 s and 190 MB more at the peak (2026-12-22).
+_WRITE_CACHE_KIB = 4 * 1024
 
 
 def _expect_full_scan(database: sqlite3.Connection) -> None:

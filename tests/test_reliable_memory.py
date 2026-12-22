@@ -753,6 +753,27 @@ def test_state_root_rejects_abnormal_sqlite_lock_probe(tmp_path, monkeypatch):
         validate_state_root(tmp_path)
 
 
+def test_a_directory_whose_locks_work_is_probed_once(tmp_path, monkeypatch):
+    probed = []
+    probe = reliable_memory._sqlite_lock_probe
+    monkeypatch.setattr(
+        reliable_memory, "_sqlite_lock_probe", lambda path: probed.append(path) or probe(path)
+    )
+    for root in (tmp_path / "one", tmp_path / "one", tmp_path / "other"):
+        validate_state_root(root)
+    assert probed == [tmp_path / "one", tmp_path / "other"]
+
+
+def test_a_failed_lock_probe_is_asked_again(tmp_path, monkeypatch):
+    answers = [None, False, True]
+    monkeypatch.setattr(reliable_memory, "_sqlite_lock_probe", lambda path: answers.pop(0))
+    for _ in range(2):
+        with pytest.raises(UnsafeStateRoot, match="locking"):
+            validate_state_root(tmp_path)
+    validate_state_root(tmp_path)
+    assert answers == []
+
+
 def test_state_root_cloud_folder_detection_is_warning_only(tmp_path):
     cloud_root = tmp_path / "OneDrive" / "state"
     with pytest.warns(RuntimeWarning, match="cloud-synchronized"):
@@ -773,7 +794,7 @@ def test_normal_lock_contention_is_reported_by_sqlite(tmp_path):
         second.close()
 
 
-def test_concurrent_state_root_validation_uses_unique_probe_databases(tmp_path, monkeypatch):
+def test_concurrent_lock_probes_use_unique_databases(tmp_path, monkeypatch):
     root = tmp_path / "state"
     root.mkdir()
     connected_paths = []
@@ -790,9 +811,9 @@ def test_concurrent_state_root_validation_uses_unique_probe_databases(tmp_path, 
     monkeypatch.setattr(reliable_memory, "_windows_reparse_point", lambda path: False)
     monkeypatch.setattr(reliable_memory, "_set_owner_only", lambda path, mode: True)
     with ThreadPoolExecutor(max_workers=24) as executor:
-        results = list(executor.map(lambda _index: validate_state_root(root), range(64)))
+        results = list(executor.map(lambda _index: reliable_memory._sqlite_lock_probe(root), range(64)))
 
-    assert results == [None] * 64
+    assert results == [True] * 64
     probes = {path for path in connected_paths if path.name.startswith(".llm-wiki-lock-probe-")}
     assert len(probes) == 64
     assert not list(root.glob(".llm-wiki-lock-probe-*"))
@@ -915,11 +936,42 @@ def _wait_until_settled():
 
 def _checked(path):
     """The verdict, and whether SQLite was asked to read the whole file for it."""
-    statements = []
-    with contextlib.closing(sqlite3.connect(path)) as database:
-        database.set_trace_callback(statements.append)
+    read = []
+    checks = reliable_memory._every_page_and_reference_checks
+    with pytest.MonkeyPatch.context() as patch, contextlib.closing(sqlite3.connect(path)) as database:
+        patch.setattr(
+            reliable_memory,
+            "_every_page_and_reference_checks",
+            lambda connection: read.append(1) or checks(connection),
+        )
         sound = reliable_memory.database_structure_sound(database)
-    return sound, "PRAGMA integrity_check" in statements
+    return sound, bool(read)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="no change time to key the answer by")
+def test_a_check_leaves_the_stamps_other_processes_remember(tmp_path):
+    path = tmp_path / "led ger%20#1.sqlite3"
+    _settled_database(path)
+    before = reliable_memory._database_file_identity(str(path))
+
+    assert _checked(path) == (True, True)
+    assert before is not None
+    assert reliable_memory._database_file_identity(str(path)) == before
+
+
+def test_a_file_another_writer_holds_is_checked_through_the_callers_connection(tmp_path):
+    path = tmp_path / "ledger.sqlite3"
+    _settled_database(path)
+    with contextlib.closing(sqlite3.connect(path)) as database:
+        database.execute("PRAGMA locking_mode=EXCLUSIVE")
+        with database:
+            database.execute("INSERT INTO parent VALUES (1)")
+        _wait_until_settled()
+        assert reliable_memory.database_structure_sound(database)
+        with database:
+            database.execute("INSERT INTO child VALUES (404)")
+        _wait_until_settled()
+        assert not reliable_memory.database_structure_sound(database)
 
 
 @pytest.mark.skipif(os.name == "nt", reason="no change time to key the answer by")

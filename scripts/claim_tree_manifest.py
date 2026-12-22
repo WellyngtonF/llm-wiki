@@ -263,7 +263,11 @@ def validate_claim_tree_manifest(value: object) -> dict[str, object]:
 
 
 def _guardrail_relative(vault: Path, path: Path) -> str:
-    return unicodedata.normalize("NFC", path.relative_to(vault).as_posix())
+    # `relative_to` builds a path object per ancestor; the name is all we need.
+    root, text = str(vault).rstrip(os.sep) + os.sep, str(path)
+    if not text.startswith(root):
+        return unicodedata.normalize("NFC", path.relative_to(vault).as_posix())
+    return unicodedata.normalize("NFC", text[len(root):].replace(os.sep, "/"))
 
 
 def _is_link_like(entry: os.DirEntry, metadata: os.stat_result) -> bool:

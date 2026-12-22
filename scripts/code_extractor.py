@@ -939,6 +939,7 @@ class _Collector:
         _require_stop_arguments(deadline, cancelled)
         self.deadline = deadline
         self.cancelled = cancelled
+        self.asked_to_stop = 0
         self.nodes: dict[str, dict[str, object]] = {}
         self.occurrences: list[dict[str, object]] = []
         self.assertions: list[dict[str, object]] = []
@@ -972,13 +973,23 @@ class _Collector:
         self.syntax_functions: dict[str, list[tuple[object, str]]] = {}
 
     def check(self, records: object, maximum: int, label: str) -> None:
-        self.check_stop()
+        self.glance_at_stop()
         if len(records) > maximum:  # type: ignore[arg-type]
             raise ValueError(f"code extraction {label} ceiling exceeded")
 
     def check_stop(self) -> None:
         """The stop checks alone: the constructor already validated both arguments."""
         _raise_when_stopped(self.deadline, self.cancelled)
+
+    def glance_at_stop(self) -> None:
+        """`check_stop` for a loop over nodes: one call in 256 looks.
+
+        Those loops ask 7.6 million times for this repository, and 256 nodes take
+        less than a millisecond. A loop over anything larger calls `check_stop`.
+        """
+        if self.asked_to_stop & 255 == 0:
+            self.check_stop()
+        self.asked_to_stop += 1
 
     def add_node(
         self,
@@ -1257,7 +1268,7 @@ class _Collector:
         """
         stack: list[ast.AST] = list(reversed(body))
         while stack:
-            self.check_stop()
+            self.glance_at_stop()
             nested = self._python_definition(ctx, stack.pop(), owner)
             stack.extend(reversed(nested))
 
@@ -1513,7 +1524,7 @@ class _Collector:
         )
         aliases, sites = self._imports_and_edge_sites(ctx, tree)
         for node, owner in sites:
-            self.check_stop()
+            self.glance_at_stop()
             self._python_node_edges(ctx, node, aliases, owner)
 
     def _imports_and_edge_sites(
@@ -1529,7 +1540,7 @@ class _Collector:
         sites: list[tuple[ast.AST, ast.AST | None]] = []
         waiting: deque[tuple[ast.AST, ast.AST | None]] = deque([(tree, None)])
         while waiting:
-            self.check_stop()
+            self.glance_at_stop()
             node, owner = waiting.popleft()
             if isinstance(node, (ast.ClassDef, ast.Call)):
                 sites.append((node, owner))
@@ -1821,7 +1832,7 @@ class _Collector:
         nodes = self._syntax_nodes(root, self.limits.max_occurrences * 4)
         classes = self._syntax_classes(ctx, nodes)
         for node in nodes:
-            self.check_stop()
+            self.glance_at_stop()
             self._syntax_function(ctx, node, classes)
 
     def _syntax_file(self, source: _CapturedSource) -> _SyntaxFile:
@@ -1835,7 +1846,7 @@ class _Collector:
     def _syntax_classes(self, ctx: _SyntaxFile, nodes: list[object]) -> list[tuple[object, str, str]]:
         classes: list[tuple[object, str, str]] = []
         for node in nodes:
-            self.check_stop()
+            self.glance_at_stop()
             record = self._syntax_class(ctx, node)
             if record is not None:
                 classes.append(record)
@@ -1932,7 +1943,7 @@ class _Collector:
             (_CALL_TYPES, self._syntax_call_edge),
         )
         for node in self._syntax_nodes(root, self.limits.max_occurrences * 4):
-            self.check_stop()
+            self.glance_at_stop()
             _dispatch_syntax_node(ctx, node, functions, handlers)
 
     def _syntax_class_edges(self, ctx: _SyntaxFile, node: object, _functions: object) -> None:

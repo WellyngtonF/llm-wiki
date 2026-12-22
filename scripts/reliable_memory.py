@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import ctypes
 import errno
+import functools
 import hashlib
 import json
 import math
@@ -493,12 +494,35 @@ def _warn_if_cloud_synchronized(path: Path) -> None:
 def validate_state_root(path: Path) -> None:
     """Fail closed when a runtime root lacks known-safe local lock semantics."""
     path = Path(path)
-    _require_local_non_reparse_root(path)
+    if _directory_identity(path) not in _SAFE_DIRECTORIES:
+        _require_local_non_reparse_root(path)
     _warn_if_cloud_synchronized(path)
     path.mkdir(parents=True, exist_ok=True)
     _set_owner_only(path, 0o700)
+    directory = _directory_identity(path)
+    if directory in _SAFE_DIRECTORIES:
+        return
     if _sqlite_lock_probe(path) is not True:
         raise UnsafeStateRoot(f"state root failed the SQLite two-connection locking probe: {path}")
+    if directory is not None:
+        _SAFE_DIRECTORIES.add(directory)
+
+
+# Directories this process has already seen to be local and to exclude a second
+# writer; a refusal is never remembered. One hook opens its databases 85 times and
+# asked both questions about the same directory every time (2026-12-22).
+_SAFE_DIRECTORIES: set[tuple[int, int]] = set()
+
+
+def _directory_identity(path: Path) -> tuple[int, int] | None:
+    """The device and inode a name leads to now, or None when nothing proves them."""
+    if _windows_reparse_point(path):
+        return None
+    try:
+        info = path.stat()
+    except OSError:
+        return None
+    return (info.st_dev, info.st_ino) if info.st_ino else None
 
 
 def _owner_permissions_supported(path: Path) -> bool:
@@ -933,14 +957,41 @@ def database_structure_sound(database: sqlite3.Connection) -> bool:
     identity = None if database.in_transaction else _database_file_identity(path)
     if identity is not None and _SOUND_DATABASES.get(path) == identity:
         return True
-    integrity = database.execute("PRAGMA integrity_check").fetchall()
-    if len(integrity) != 1 or integrity[0][0] != "ok":
-        return False
-    if database.execute("PRAGMA foreign_key_check").fetchall():
+    if not _file_or_connection_checks(database, path if identity else None):
         return False
     if identity is not None and _database_file_identity(path) == identity:
         _SOUND_DATABASES[path] = identity
     return True
+
+
+# More than any runtime database may hold.
+_CHECK_MAP_BYTES = 1 << 30
+
+
+def _file_or_connection_checks(database: sqlite3.Connection, settled: str | None) -> bool:
+    """The answer for a settled file through a map of it, which halves the CPU.
+
+    The map needs a read-only connection of its own: closing the map of a
+    writable one moves the file's change time, and with it every process's
+    remembered answer. Whatever stops that connection, the caller's own decides.
+    """
+    if settled is not None:
+        try:
+            with contextlib.closing(
+                sqlite3.connect(f"{Path(settled).as_uri()}?mode=ro", uri=True, timeout=0)
+            ) as mapped:
+                mapped.execute(f"PRAGMA mmap_size={_CHECK_MAP_BYTES}")
+                return _every_page_and_reference_checks(mapped)
+        except (sqlite3.Error, ValueError):
+            pass
+    return _every_page_and_reference_checks(database)
+
+
+def _every_page_and_reference_checks(database: sqlite3.Connection) -> bool:
+    integrity = database.execute("PRAGMA integrity_check").fetchall()
+    if len(integrity) != 1 or integrity[0][0] != "ok":
+        return False
+    return not database.execute("PRAGMA foreign_key_check").fetchall()
 
 
 def open_readonly_operational_db(
@@ -1573,14 +1624,17 @@ def _require_normalized_relative(path: PurePosixPath, value: str) -> None:
         raise ValueError("path must be normalized and relative")
 
 
-def _under_root(path: PurePosixPath, root: PurePosixPath) -> bool:
-    return path == root or root in path.parents
+@functools.lru_cache(maxsize=64)
+def _root_parts(root: str) -> tuple[str, ...]:
+    return PurePosixPath(root).parts
 
 
 def _require_inside_a_root(path: PurePosixPath, allowed_roots: tuple[str, ...]) -> None:
-    roots = tuple(PurePosixPath(root) for root in allowed_roots)
-    if not roots or not any(_under_root(path, root) for root in roots):
-        raise ValueError("path is outside every allowed root")
+    for root in allowed_roots:
+        parts = _root_parts(root)
+        if path.parts[: len(parts)] == parts:
+            return
+    raise ValueError("path is outside every allowed root")
 
 
 def restricted_relative_path(value: str, allowed_roots: tuple[str, ...]) -> PurePosixPath:

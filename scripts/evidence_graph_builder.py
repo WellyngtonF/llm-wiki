@@ -23,13 +23,16 @@ generation remains fully readable.
 
 from __future__ import annotations
 
+import contextlib
+import gc
 import hashlib
 import json
 import math
 import re
 import sqlite3
+import threading
 import time
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import closing
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -1738,6 +1741,34 @@ def _sort_record_ids(records: Mapping[str, list[str]]) -> None:
         record_ids.sort()
 
 
+_building = threading.Lock()
+_builds = 0
+_collected_before = False
+
+
+@contextlib.contextmanager
+def _cycles_left_alone() -> Iterator[None]:
+    """No cycle collection while a build holds millions of live records.
+
+    They are freed by their reference counts. The collector only walked them
+    again and again, a third of the CPU of indexing this repository (2026-12-22).
+    """
+    global _builds, _collected_before
+    with _building:
+        if _builds == 0:
+            _collected_before = gc.isenabled()
+            gc.disable()
+        _builds += 1
+    try:
+        yield
+    finally:
+        with _building:
+            _builds -= 1
+            if _builds == 0 and _collected_before:
+                gc.enable()
+
+
+@_cycles_left_alone()
 def build_incremental_generation(
     catalog: generation_catalog.GenerationCatalog,
     *,
