@@ -168,10 +168,13 @@ def _when_active(resolved: Path, relative: str) -> str | None:
 _link_graph_cache: dict[str, list[str]] | None = None
 
 
+# `source_name`: see `evidence_graph.SOURCE_NAMES`.
 _LINKS_SQL = """
-            WITH pages AS (
+            WITH source_name AS MATERIALIZED (
+              SELECT source_id, relative_path FROM source
+            ), pages AS (
               SELECT o.node_id, min(s.relative_path) AS relative_path
-              FROM occurrence o JOIN source s USING(source_id)
+              FROM occurrence o JOIN source_name s USING(source_id)
               JOIN node n USING(node_id)
               WHERE n.kind IN ('knowledge-page', 'decision', 'debugging-note')
               GROUP BY o.node_id

@@ -373,12 +373,12 @@ def _record_prompt(hook: dict, prompt: str) -> None:
         _complete_prompt_operation(scope, prompt_hash, operation_id)
 
 
-def main() -> int:
+def capture_event(hook: dict) -> None:
+    """One prompt, recorded or its failure recorded; never raises."""
     try:
-        hook = _read_hook_input()
         prompt = str(hook.get("prompt") or "").strip()
         if _should_skip(prompt, _hook_cwd(hook)):
-            return 0
+            return
         _record_prompt(hook, prompt)
     except Exception as error:  # noqa: BLE001
         # Last-resort: never break the user's session over a logging hook,
@@ -386,6 +386,10 @@ def main() -> int:
         record_capture_failure(
             "user_prompt_hook", f"{type(error).__name__}: {error}", error=error
         )
+
+
+def main() -> int:
+    capture_event(_read_hook_input())
     return 0
 
 

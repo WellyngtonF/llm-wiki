@@ -932,4 +932,7 @@ echo "Optional enhancements:"
 echo "  uv sync --locked --no-default-groups --inexact --extra hybrid"
 echo "  uv sync --locked --no-default-groups --inexact --extra code-graph"
 echo "  uv sync --locked --no-default-groups --inexact --extra reranker"
+if [ "$(uname -sm)" = "Darwin arm64" ]; then
+  echo "  uv sync --locked --no-default-groups --inexact --extra apple   # shared server in 0.6 GB instead of 1.5"
+fi
 echo ""

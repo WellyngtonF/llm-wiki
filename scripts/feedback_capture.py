@@ -342,15 +342,23 @@ def _capture_from_stdin() -> int:
     payload = _stdin_payload()
     if payload is None:
         return 0
+    capture_event(payload)
+    return 0
+
+
+def capture_event(payload: dict) -> None:
+    """Scan one message for a correction and name the candidate it left, if any."""
+    text = _payload_field(payload, "text", "")
+    if not text.strip():
+        return
     cid = capture_from_text(
-        _payload_field(payload, "text", ""),
+        text,
         session_id=_payload_field(payload, "session_id", "unknown"),
         slug=_payload_field(payload, "slug", "unknown"),
         trigger=_payload_field(payload, "trigger", "stdin"),
     )
     if cid:
         print(cid)
-    return 0
 
 
 def _payload_field(payload: dict, name: str, default: str) -> str:

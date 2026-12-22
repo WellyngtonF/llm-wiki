@@ -466,14 +466,9 @@ def _probe_value(output: bytes, allow_empty: bool) -> str:
     return value
 
 
-def _git_output(
-    root: Path,
-    subcommand: str,
-    *arguments: str,
-    deadline: float | None = None,
-    cancelled=None,
-    allow_empty: bool = False,
-) -> str:
+def _git_probe(
+    root: Path, subcommand: str, *arguments: str, deadline: float | None, cancelled
+) -> bytes:
     _check_stop(deadline, cancelled)
     command = ["git", "-C", str(root), subcommand, *arguments]
     process = _git_probe_process(root, command)
@@ -489,6 +484,18 @@ def _git_output(
         _close_probe(process)
         watch.finish()
     _require_probe_success(watch, process, command, output)
+    return output
+
+
+def _git_output(
+    root: Path,
+    subcommand: str,
+    *arguments: str,
+    deadline: float | None = None,
+    cancelled=None,
+    allow_empty: bool = False,
+) -> str:
+    output = _git_probe(root, subcommand, *arguments, deadline=deadline, cancelled=cancelled)
     return _probe_value(output, allow_empty)
 
 
@@ -519,34 +526,76 @@ def _non_git_scope(local_root: str) -> RepositoryScope:
     )
 
 
+def _serialized_roots(requested: Path, toplevel: str, common) -> tuple[str, str]:
+    """Both roots as text, once the checkout is known to contain `requested`.
+
+    `common` is asked for only then: a checkout that does not is not this path's.
+    """
+    checkout_path = Path(toplevel).resolve(strict=True)
+    if not checkout_path.is_dir():
+        raise ValueError("Git checkout root must be a directory")
+    requested.relative_to(checkout_path)
+    return (
+        _local_serialized_path(checkout_path, strict=True),
+        _local_serialized_path(Path(common()), strict=True),
+    )
+
+
+def _git_identity(
+    requested: Path, deadline: float | None, cancelled
+) -> tuple[str, str, str] | None:
+    """(checkout root, common dir, commit) from one Git process, or None.
+
+    Every search and every hook resolves its scope, and a process costs more than
+    the answer. None covers every shape this cannot settle -- no checkout, no
+    commit yet, a path with a line break -- and the caller then asks one question
+    at a time, which is where each refusal is named.
+    """
+    if not _has_git_marker(requested):
+        return None
+    try:
+        output = _git_probe(
+            requested,
+            "rev-parse",
+            "--path-format=absolute",
+            "--show-toplevel",
+            "--git-common-dir",
+            "HEAD^{commit}",
+            deadline=deadline,
+            cancelled=cancelled,
+        )
+        toplevel, common, commit = (
+            _probe_value(line, False) for line in output.rstrip(b"\r\n").split(b"\n")
+        )
+        _validated_commit(commit)
+        return (*_serialized_roots(requested, toplevel, lambda: common), commit)
+    except TimeoutError:
+        raise
+    except (OSError, subprocess.SubprocessError, UnicodeError, ValueError):
+        return None
+
+
 def _git_roots(
     requested: Path, deadline: float | None, cancelled
 ) -> tuple[str, str]:
     """(checkout root, common dir) for the checkout that contains `requested`."""
-    checkout_path = Path(
-        _git_value(
-            requested,
-            "--path-format=absolute",
-            "--show-toplevel",
-            deadline=deadline,
-            cancelled=cancelled,
-        )
-    ).resolve(strict=True)
-    if not checkout_path.is_dir():
-        raise ValueError("Git checkout root must be a directory")
-    requested.relative_to(checkout_path)
-    common = Path(
-        _git_value(
+    toplevel = _git_value(
+        requested,
+        "--path-format=absolute",
+        "--show-toplevel",
+        deadline=deadline,
+        cancelled=cancelled,
+    )
+    return _serialized_roots(
+        requested,
+        toplevel,
+        lambda: _git_value(
             requested,
             "--path-format=absolute",
             "--git-common-dir",
             deadline=deadline,
             cancelled=cancelled,
-        )
-    )
-    return (
-        _local_serialized_path(checkout_path, strict=True),
-        _local_serialized_path(common, strict=True),
+        ),
     )
 
 
@@ -597,6 +646,23 @@ def _git_commit_of(requested: Path, deadline: float | None, cancelled) -> str | 
         raise RepositoryScopeUnavailable("Git commit identity is unavailable") from exc
 
 
+def _git_identity_in_steps(
+    requested: Path, deadline: float | None, cancelled
+) -> tuple[str, str, str | None] | None:
+    """The same identity, one probe per fact; None when no checkout holds the path."""
+    try:
+        roots = _git_roots(requested, deadline, cancelled)
+    except TimeoutError:
+        raise
+    except (OSError, subprocess.SubprocessError, UnicodeError, ValueError) as exc:
+        if _has_git_marker(requested):
+            raise RepositoryScopeUnavailable(
+                "Git checkout marker exists but repository identity is unavailable"
+            ) from exc
+        return None
+    return (*roots, _git_commit_of(requested, deadline, cancelled))
+
+
 def _requested_directory(directory: Path) -> Path:
     requested = Path(directory).resolve(strict=True)
     if not requested.is_dir():
@@ -630,17 +696,12 @@ def resolve_repository_scope(
     _check_stop(deadline, cancelled)
     requested = _requested_directory(directory)
     local_root = _local_scope_path(requested)
-    try:
-        checkout_root, git_common_dir = _git_roots(requested, deadline, cancelled)
-    except TimeoutError:
-        raise
-    except (OSError, subprocess.SubprocessError, UnicodeError, ValueError) as exc:
-        if _has_git_marker(requested):
-            raise RepositoryScopeUnavailable(
-                "Git checkout marker exists but repository identity is unavailable"
-            ) from exc
+    identity = _git_identity(requested, deadline, cancelled)
+    if identity is None:
+        identity = _git_identity_in_steps(requested, deadline, cancelled)
+    if identity is None:
         return _non_git_scope(local_root)
-    git_commit = _git_commit_of(requested, deadline, cancelled)
+    checkout_root, git_common_dir, git_commit = identity
     repository_id = derive_repository_id(
         checkout_root=checkout_root,
         git_common_dir=git_common_dir,

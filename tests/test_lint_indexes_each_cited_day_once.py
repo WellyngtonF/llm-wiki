@@ -74,3 +74,35 @@ def test_interleaved_citations_index_each_day_once_and_keep_page_order(
         "knowledge/notes/alpha.md",
         "knowledge/notes/beta.md",
     ]
+
+
+def test_a_claim_page_reports_its_first_failing_claim_in_page_order(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Claims resolve grouped by day, so a later claim can fail before an earlier one."""
+    import lint_memory
+
+    def claim(day: str, name: str) -> dict:
+        return {"evidence": {"reference": f"daily:{day}"}, "name": name}
+
+    ledgers = {
+        "alpha": [claim("2026-01-02", "a0"), claim("2026-01-01", "a1")],
+        "beta": [claim("2026-01-01", "good"), claim("2026-01-02", "b1")],
+        "gamma": [claim("2026-01-01", "good")],
+        "delta": [{"name": "no evidence at all"}],
+    }
+    pages = [tmp_path / f"{name}.md" for name in ledgers]
+    monkeypatch.setattr(lint_memory, "ROOT", tmp_path)
+    monkeypatch.setattr(lint_memory, "_page_claim_records", lambda page: ledgers[page.stem])
+
+    def matches(_resolver, record: dict) -> None:
+        if record["name"] != "good":
+            raise ValueError(record["name"])
+
+    monkeypatch.setattr(lint_memory, "_require_evidence_matches", matches)
+
+    assert lint_memory.check_claim_schemas(pages, resolver=object()) == [
+        "alpha.md: a0",
+        "beta.md: b1",
+        "delta.md: no evidence at all",
+    ]

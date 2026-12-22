@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import argparse
+import importlib
+import io
 import json
 import os
 import re
@@ -13,7 +15,7 @@ import sys
 import time
 import uuid
 from collections.abc import Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta
 from functools import partial
 from pathlib import Path
@@ -156,6 +158,10 @@ DELEGATES = frozenset(
         "heartbeat_record.py",
         "feedback_capture.py",
     }
+)
+# The delegates of the two frequent events, which run in this process.
+CALLED_DELEGATES = frozenset(
+    {"user_prompt_capture.py", "post_tool_capture.py", "feedback_capture.py"}
 )
 # The two thin wrappers that used to spawn the detached flush. They were deleted on
 # 2026-09-17 — the adapter captures these events itself — and this map outlives them
@@ -529,6 +535,10 @@ def _run_delegate(
 ) -> subprocess.CompletedProcess[str]:
     if name not in DELEGATES:
         raise ValueError("invalid integration delegate")
+    if name in CALLED_DELEGATES:
+        result = _call_delegate(name, payload)
+        _forward_delegate_stdout(result, forward_stdout)
+        return result
     env = os.environ.copy()
     if project_dir is not None:
         env["CLAUDE_PROJECT_DIR"] = str(project_dir)
@@ -547,6 +557,28 @@ def _run_delegate(
     )
     _forward_delegate_stdout(result, forward_stdout)
     return result
+
+
+def _call_delegate(
+    name: str, payload: Mapping[str, Any]
+) -> subprocess.CompletedProcess[str]:
+    """The delegate's work inside this process, with a child's answer.
+
+    These run on every prompt and every tool call, and starting an interpreter for
+    each cost more than the line it wrote. A delegate still sees only JSON, still
+    writes to no stream of ours, and still cannot fail the hook.
+    """
+    event = json.loads(json.dumps(payload, ensure_ascii=False))
+    # A child ran in the vault, so an event that names no directory was the vault's.
+    event["cwd"] = event.get("cwd") or str(ROOT)
+    output = io.StringIO()
+    returncode = 0
+    with redirect_stdout(output), redirect_stderr(io.StringIO()):
+        try:
+            importlib.import_module(Path(name).stem).capture_event(event)
+        except Exception:  # noqa: BLE001 - a hook outlives its breadcrumb
+            returncode = 1
+    return subprocess.CompletedProcess([name], returncode, output.getvalue(), "")
 
 
 def _forward_delegate_stdout(

@@ -4,7 +4,7 @@ Measured on 2026-12-22 on an Apple-silicon Mac, the shared MCP server (ADR 0008)
 
 ## Decision
 
-- **The shared server keeps its encoder on the CPU on macOS** (`search_memory.keep_encoder_on_cpu`, called by `mcp_http.serve`). It only encodes questions. Every other process keeps the default device, so the nightly still encodes passages in bulk on the GPU. Other platforms are unchanged.
+- **The shared server keeps its encoder on the CPU on macOS** (`search_memory.keep_models_small`, called by `mcp_http.serve`; with MLX installed, ADR 0018 replaces this). It only encodes questions. Every other process keeps the default device, so the nightly still encodes passages in bulk on the GPU. Other platforms are unchanged.
 - **The shared server also answers `POST /query-vectors`**, behind the same bearer token and the same Origin, Host and peer checks, and in the same worker slots as the tool calls. It takes a model name, its revision and up to 32 texts, and returns their query vectors. It reads nothing from the vault and writes nothing. A request for another model or revision is refused.
 - **The compile asks that endpoint first** (`search_memory.shared_query_encoder`). No server, a server still warming, an older one, a busy one or a malformed answer all mean the same thing: the compile loads the model itself, as before. It asks once per run and does not retry after a refusal.
 

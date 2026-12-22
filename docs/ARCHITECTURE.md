@@ -198,7 +198,8 @@ No embedding model, vector cache, or optional package is required in this tier.
    `intfloat/multilingual-e5-small` embedding as the semantic tier (embedded, no daemon).
 3. **Graph-neighbor (weight=0.5)**: wikilink adjacency boost.
 4. **Cross-encoder reranker**: bge-reranker-v2-m3, optional. Int8 on the CPU re-scores the top 10;
-   half precision on Apple's GPU re-scores the top 20 (ADR 0017).
+   half precision on Apple's GPU re-scores the top 20 (ADR 0017). With `--extra apple`, the
+   shared server on a Mac runs this model and the encoder through MLX, without PyTorch (ADR 0018).
 
 **RRF formula**: `score = 2.0/(60+bm25_rank) + 1.0/(60+vector_rank) + 0.5/(60+graph_rank)` for signals that actually return a ranked candidate.
 

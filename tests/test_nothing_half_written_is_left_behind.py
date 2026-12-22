@@ -90,3 +90,45 @@ def test_a_failed_windows_publish_leaves_no_temporary_beside_the_page(
         coordinator._publish_windows_target(row, target, b"two\n")
 
     assert sorted(path.name for path in target.parent.iterdir()) == [target.name]
+
+
+def test_images_marked_pruned_before_the_kill_are_removed_not_restored(
+    tmp_path: Path,
+) -> None:
+    """Killed between the commit and the removal: the row already says pruned."""
+    coordinator = _coordinator(tmp_path)
+    transaction_id = _committed(coordinator)
+    staged = _kill_a_prune(coordinator, transaction_id)
+    coordinator._mark_artifacts_pruned([transaction_id], float("inf"), None)
+
+    coordinator.prune(now=datetime.now(timezone.utc) + timedelta(days=30))
+
+    artifacts = coordinator.transaction_root / transaction_id
+    assert (staged.exists(), artifacts.exists()) == (False, False)
+
+
+def test_a_batch_that_cannot_be_marked_puts_every_image_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    coordinator = _coordinator(tmp_path)
+    identifiers = []
+    for index in range(3):
+        record = coordinator.prepare(
+            [MarkdownChange.create(f"knowledge/notes/page-{index}.md", b"one\n")],
+            operation_id=f"write-{index}",
+        )
+        coordinator.apply(record.id)
+        identifiers.append(record.id)
+    later = datetime.now(timezone.utc) + timedelta(days=30)
+
+    def refuse(*_arguments: object) -> None:
+        raise OSError("disk full")
+
+    with monkeypatch.context() as patched:
+        patched.setattr(coordinator, "_mark_artifacts_pruned", refuse)
+        with pytest.raises(OSError, match="disk full"):
+            coordinator.prune(now=later)
+    kept = [(coordinator.transaction_root / name).is_dir() for name in identifiers]
+
+    assert kept == [True] * 3
+    assert coordinator.prune(now=later) == 3

@@ -364,13 +364,18 @@ def _capture_tool(hook: dict) -> None:
     )
 
 
-def main() -> int:
+def capture_event(hook: dict) -> None:
+    """One tool call, recorded or its failure recorded; never raises."""
     try:
-        _capture_tool(_read_hook_input())
+        _capture_tool(hook)
     except Exception as error:  # noqa: BLE001
         record_capture_failure(
             "post_tool_hook", f"{type(error).__name__}: {error}", error=error
         )
+
+
+def main() -> int:
+    capture_event(_read_hook_input())
     return 0
 
 

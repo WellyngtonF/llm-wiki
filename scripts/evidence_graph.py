@@ -11,6 +11,7 @@ import sqlite3
 import stat
 import time
 import uuid
+from array import array
 from bisect import bisect_left
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from enum import Enum, unique
@@ -413,23 +414,41 @@ def _canonical_json(value: object, label: str) -> str:
 # (measured 2026-09-12). The newline offsets of a source are a fact about the
 # source; taken once, every occurrence of it is a binary search. Same check,
 # same refusal, nothing traded.
-@lru_cache(maxsize=64)
-def _newline_offsets(content: bytes) -> tuple[int, ...]:
-    offsets: list[int] = []
+#
+# Occurrences arrive ordered by a hashed id, so consecutive ones name unrelated
+# sources. A 64-entry cache held 5% of a 1 700-file repository and rescanned a
+# file for almost every occurrence (2026-12-22); one pass keeps them all, packed.
+class _SourceLines:
+    """The newline offsets of every source one pass over a generation meets."""
+
+    def __init__(self, source_content: Mapping[str, bytes]):
+        self._content = source_content
+        self._offsets: dict[str, array[int]] = {}
+
+    def of(self, source_id: str) -> array[int]:
+        offsets = self._offsets.get(source_id)
+        if offsets is None:
+            offsets = _newline_offsets(self._content[source_id])
+            self._offsets[source_id] = offsets
+        return offsets
+
+
+def _newline_offsets(content: bytes) -> array[int]:
+    offsets = array("Q")
     position = content.find(b"\n")
     while position >= 0:
         offsets.append(position)
         position = content.find(b"\n", position + 1)
-    return tuple(offsets)
+    return offsets
 
 
-def _line_at(offsets: tuple[int, ...], index: int) -> int:
+def _line_at(offsets: Sequence[int], index: int) -> int:
     """The 1-based line the byte at `index` starts on."""
     return bisect_left(offsets, index) + 1
 
 
 def _validate_occurrence_lines(
-    content: bytes,
+    offsets: Sequence[int],
     start: int,
     end: int,
     line_start: int,
@@ -437,7 +456,6 @@ def _validate_occurrence_lines(
 ) -> None:
     if end <= start:
         raise ValueError("occurrence byte range must be non-empty")
-    offsets = _newline_offsets(content)
     expected = (_line_at(offsets, start), _line_at(offsets, end))
     if (line_start, line_end) != expected:
         raise ValueError("occurrence line range does not match its captured source bytes")
@@ -514,7 +532,8 @@ def _configure_write(database: sqlite3.Connection) -> None:
     if str(mode).casefold() != "delete":
         raise sqlite3.OperationalError("Evidence Graph requires rollback-journal DELETE mode")
     database.execute("PRAGMA synchronous=FULL")
-    database.execute("PRAGMA foreign_keys=ON")
+    # Checked once over the finished tables, by `_has_dangling_reference`.
+    database.execute("PRAGMA foreign_keys=OFF")
     database.execute("PRAGMA trusted_schema=OFF")
 
 
@@ -640,6 +659,7 @@ def _normalized_node_rows(
 def _normalized_occurrence(
     record: Mapping[str, object],
     source_content: dict[str, bytes],
+    lines: _SourceLines,
 ) -> tuple:
     _closed(record, _OCCURRENCE_KEYS, "occurrence")
     source_id = _text(record["source_id"], "source_id", maximum=512)
@@ -652,7 +672,7 @@ def _normalized_occurrence(
     line_end = _integer(
         record["line_end"], "line_end", minimum=line_start, maximum=2**31 - 1
     )
-    _validate_occurrence_lines(source_content[source_id], start, end, line_start, line_end)
+    _validate_occurrence_lines(lines.of(source_id), start, end, line_start, line_end)
     return (
         _text(record["occurrence_id"], "occurrence_id", maximum=512),
         None if record["node_id"] is None else _node_id(record["node_id"]),
@@ -673,6 +693,7 @@ def _normalized_occurrence_rows(
     monotonic: Callable[[], float],
 ) -> list[tuple]:
     normalized = []
+    lines = _SourceLines(source_content)
     for record in _ordered_stopped(
         occurrences,
         "occurrence_id",
@@ -682,7 +703,7 @@ def _normalized_occurrence_rows(
         monotonic=monotonic,
     ):
         _check_build_stop(deadline, cancelled, monotonic)
-        normalized.append(_normalized_occurrence(record, source_content))
+        normalized.append(_normalized_occurrence(record, source_content, lines))
     return normalized
 
 
@@ -933,6 +954,27 @@ def _normalized_generation_rows(
     return normalized
 
 
+def _has_dangling_reference(database: sqlite3.Connection) -> bool:
+    """What `PRAGMA foreign_key_check` asks, without a key lookup per row.
+
+    `source` keeps each file's bytes in the same b-tree as its key, so SQLite
+    reads whole files to compare keys: the pragma took 16 s over 226 000
+    evidence rows, three times per code index (2026-12-22). Materializing the
+    parent keys first asks the same of every declared reference in 1.5 s. The
+    unary plus keeps SQLite from answering `IN` out of that same b-tree.
+    """
+    for table in _TABLE_COLUMNS:
+        references = database.execute(f"PRAGMA foreign_key_list({table})").fetchall()
+        for _id, _seq, parent, column, parent_key, *_actions in references:
+            dangling = database.execute(
+                f"SELECT 1 FROM {table} WHERE {column} IS NOT NULL "
+                f"AND {column} NOT IN (SELECT +{parent_key} FROM {parent}) LIMIT 1"
+            ).fetchone()
+            if dangling is not None:
+                return True
+    return False
+
+
 def _write_generation_tables(
     database: sqlite3.Connection,
     schema: GraphSchema,
@@ -960,8 +1002,7 @@ def _write_generation_tables(
         "INSERT INTO dependency VALUES (?, ?, ?, ?, ?)", normalized["dependencies"]
     )
     database.execute("PRAGMA user_version=2")
-    violations = database.execute("PRAGMA foreign_key_check").fetchone()
-    if violations is not None:
+    if _has_dangling_reference(database):
         raise ValueError("Evidence Graph records violate referential integrity")
 
 
@@ -1034,6 +1075,11 @@ def _published_database(
     )
     if temporary.stat().st_size > MAX_DATABASE_BYTES:
         raise ValueError("Evidence Graph database exceeds the supported byte ceiling")
+    # The registration that follows asks the same question of the same bytes.
+    # Asked twice, it was half of a 136 s code index (2026-12-22).
+    _remember_artifact_format(
+        _hashed_database_bytes(temporary, deadline, cancelled, monotonic), schema, None
+    )
     try:
         os.link(temporary, path)
     except FileExistsError:
@@ -1219,7 +1265,9 @@ def _require_stored_nodes(
         _stored_json(row["metadata_json"], "node metadata")
 
 
-def _require_stored_occurrence(row: sqlite3.Row, source_content: dict[str, bytes]) -> None:
+def _require_stored_occurrence(
+    row: sqlite3.Row, source_content: dict[str, bytes], lines: _SourceLines
+) -> None:
     _text(row["occurrence_id"], "occurrence_id", maximum=512)
     if row["node_id"] is not None:
         _node_id(row["node_id"])
@@ -1232,7 +1280,7 @@ def _require_stored_occurrence(row: sqlite3.Row, source_content: dict[str, bytes
         raise ValueError("occurrence byte range is outside its captured source")
     line_start = _integer(row["line_start"], "line_start", minimum=1, maximum=2**31 - 1)
     line_end = _integer(row["line_end"], "line_end", minimum=line_start, maximum=2**31 - 1)
-    _validate_occurrence_lines(source_content[source_id], start, end, line_start, line_end)
+    _validate_occurrence_lines(lines.of(source_id), start, end, line_start, line_end)
 
 
 def _require_stored_occurrences(
@@ -1242,9 +1290,10 @@ def _require_stored_occurrences(
     monotonic: Callable[[], float],
     cancelled: Callable[[], bool] | None,
 ) -> None:
+    lines = _SourceLines(source_content)
     for row in database.execute("SELECT * FROM occurrence ORDER BY occurrence_id"):
         _check_build_stop(deadline, cancelled, monotonic)
-        _require_stored_occurrence(row, source_content)
+        _require_stored_occurrence(row, source_content, lines)
 
 
 def _require_assertion_resolution(resolution: object) -> None:
@@ -1481,7 +1530,7 @@ def _require_operational_pragmas(database: sqlite3.Connection, schema: GraphSche
 
 
 def _require_database_integrity(database: sqlite3.Connection) -> None:
-    if database.execute("PRAGMA foreign_key_check").fetchone() is not None:
+    if _has_dangling_reference(database):
         raise ValueError("Evidence Graph foreign key integrity check failed")
     integrity = database.execute("PRAGMA integrity_check(1)").fetchone()
     if integrity is None or integrity[0] != "ok":
@@ -1549,6 +1598,7 @@ def _validate_connection(
         _require_row_ceilings(database, expected_tables, deadline, cancelled, monotonic)
         invalid = database.execute(
             """
+WITH source_size AS MATERIALIZED (SELECT source_id, size FROM source)
 SELECT 1 FROM source
 WHERE length(sha256) != 64 OR sha256 GLOB '*[^0-9a-f]*'
    OR size < 0 OR size > 17179869184
@@ -1561,7 +1611,7 @@ UNION ALL
 SELECT 1 FROM node
 WHERE node_id = '' OR length(node_id) > 512 OR metadata_json IS NULL OR NOT json_valid(metadata_json)
 UNION ALL
-SELECT 1 FROM occurrence o JOIN source s USING(source_id)
+SELECT 1 FROM occurrence o JOIN source_size s USING(source_id)
 WHERE o.byte_start < 0 OR o.byte_end < o.byte_start OR o.byte_end > s.size
    OR o.line_start < 1 OR o.line_end < o.line_start
 UNION ALL
@@ -1576,7 +1626,7 @@ SELECT 1 FROM observation
 WHERE reason NOT IN ('ambiguous_target','dynamic_dispatch','missing_dependency',
                      'parse_error','unresolved_reference','unsupported_semantics')
 UNION ALL
-SELECT 1 FROM evidence e JOIN source s USING(source_id)
+SELECT 1 FROM evidence e JOIN source_size s USING(source_id)
 WHERE e.byte_start < 0 OR e.byte_end <= e.byte_start OR e.byte_end > s.size
    OR length(e.span_sha256) != 64 OR e.span_sha256 GLOB '*[^0-9a-f]*'
    OR (e.assertion_id IS NULL) = (e.observation_id IS NULL)
@@ -1773,11 +1823,12 @@ def _hashed_database_bytes(
     path: Path,
     deadline: float | None,
     cancelled: Callable[[], bool] | None,
+    monotonic: Callable[[], float] = time.monotonic,
 ) -> str:
     digest = hashlib.sha256()
     with open(path, "rb") as stream:
         while True:
-            _check_build_stop(deadline, cancelled, time.monotonic)
+            _check_build_stop(deadline, cancelled, monotonic)
             chunk = stream.read(IO_CHUNK_BYTES)
             if not chunk:
                 return digest.hexdigest()
@@ -1815,6 +1866,14 @@ def _remember_artifact_format(
         _remember_format_receipt(receipt, key)
 
 
+def _format_known_in_process(
+    manifest: Mapping[str, object], schema: GraphSchema
+) -> bool:
+    """Whether this process already ran the pass over the bytes the manifest binds."""
+    digest = _evidence_artifact_digest(manifest)
+    return digest is not None and _artifact_format_known(digest, schema, None)
+
+
 def _known_format_key(key: str | None, receipt: Path) -> bool:
     if key is None or key in _FORMAT_VALIDATED:
         return key is not None
@@ -1839,13 +1898,14 @@ def _validate_connection_once(
     receipt = _format_receipt_path(generation_path)
     if _known_format_key(key, receipt):
         return
-    _validate_connection(
-        database,
-        schema=schema,
-        deadline=deadline,
-        monotonic=monotonic,
-        cancelled=cancelled,
-    )
+    if not _format_known_in_process(manifest, schema):
+        _validate_connection(
+            database,
+            schema=schema,
+            deadline=deadline,
+            monotonic=monotonic,
+            cancelled=cancelled,
+        )
     if key is not None:
         _FORMAT_VALIDATED.add(key)
         _remember_format_receipt(receipt, key)
@@ -2225,11 +2285,20 @@ def _search_row(row: sqlite3.Row) -> dict[str, object]:
     }
 
 
+# A statement that joins `source` for many rows joins this instead. A key lookup
+# in `source` reads the whole file stored beside the key; a scan does not, so the
+# names are taken once per statement (`_has_dangling_reference` has the numbers).
+SOURCE_NAMES = (
+    "source_name AS MATERIALIZED (SELECT source_id, relative_path FROM source)"
+)
+
 # The first span of each page member, the form `node_locations` uses: grouped
 # over the page, never asked per node (NEW-125).
 _SYMBOL_LOCATIONS = (
+    f"{SOURCE_NAMES}, "
     "loc AS (SELECT o.node_id, MIN(o.line_start) AS line_start, s.relative_path "
-    "FROM occurrence o JOIN m ON m.node_id = o.node_id JOIN source s USING(source_id) "
+    "FROM occurrence o JOIN m ON m.node_id = o.node_id "
+    "JOIN source_name s USING(source_id) "
     "GROUP BY o.node_id)"
 )
 
@@ -3158,8 +3227,9 @@ class EvidenceGraph:
         parameters: list[object] = []
         clause = _in_clause("o.node_id", identifiers, parameters)
         rows = self._execute(
+            f"WITH {SOURCE_NAMES} "
             "SELECT o.node_id, MIN(o.line_start) AS line_start, s.relative_path "
-            "FROM occurrence o JOIN source s USING(source_id) "
+            "FROM occurrence o JOIN source_name s USING(source_id) "
             f"WHERE 1=1{clause} GROUP BY o.node_id ORDER BY o.node_id LIMIT ?",
             parameters,
             max_rows=max_rows,

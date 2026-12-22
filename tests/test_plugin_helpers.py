@@ -511,7 +511,42 @@ def _run_claude_delegate(integration_adapter, raw, event, delegate):
         )
 
 
-@pytest.mark.parametrize("delegate", ["user_prompt_capture.py", "session_start_context.py"])
+def test_a_called_delegate_answers_like_a_child(monkeypatch, capsys):
+    """Run in the hook's own process, it still shows only hook JSON and never raises."""
+    import integration_adapter
+    import user_prompt_capture
+
+    seen = []
+
+    def answer(event):
+        seen.append(event)
+        if event["prompt"] == "third prompt":
+            raise RuntimeError("secret")
+        print("diagnostics", file=sys.stderr)
+        print({"first prompt": "plain text"}.get(
+            event["prompt"], '{"hookSpecificOutput":{"additionalContext":"safe"}}'
+        ))
+
+    monkeypatch.setattr(user_prompt_capture, "capture_event", answer)
+    monkeypatch.setattr(
+        integration_adapter.subprocess, "run", lambda *_a, **_k: pytest.fail("started a child")
+    )
+    shown = []
+    for prompt in ("first prompt", "second prompt", "third prompt"):
+        arguments = (integration_adapter, {"prompt": prompt}, "user_prompt", "user_prompt_capture.py")
+        assert _run_claude_delegate(*arguments) == 0
+        shown.append(capsys.readouterr())
+
+    assert [json.loads(captured.out) if captured.out else None for captured in shown] == [
+        None,
+        {"hookSpecificOutput": {"additionalContext": "safe"}},
+        None,
+    ]
+    assert [captured.err for captured in shown] == ["", "", ""]
+    assert {event["cwd"] for event in seen} == {str(integration_adapter.ROOT)}
+
+
+@pytest.mark.parametrize("delegate", ["session_start_context.py"])
 def test_delegate_forwards_only_valid_hook_json(monkeypatch, capsys, delegate):
     import integration_adapter
 
@@ -527,7 +562,6 @@ def test_delegate_forwards_only_valid_hook_json(monkeypatch, capsys, delegate):
         ),
     )
     event, raw = {
-        "user_prompt_capture.py": ("user_prompt", {"prompt": "valid prompt"}),
         "session_start_context.py": ("session_start", {}),
     }[delegate]
 

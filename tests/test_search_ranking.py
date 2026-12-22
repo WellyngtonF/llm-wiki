@@ -16,7 +16,7 @@ import sqlite3
 import sys
 import threading
 import time
-from contextlib import closing, contextmanager, nullcontext
+from contextlib import closing, contextmanager
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -2035,7 +2035,7 @@ def test_publication_rejects_expired_deadline_before_gate(monkeypatch):
         )
 
 
-def test_the_vector_path_boosts_a_project_match_by_one_and_a_half(monkeypatch, tmp_path):
+def test_the_vector_path_boosts_a_project_match_by_one_and_a_half():
     """The lexical ladder doubles a project match; the vector path does not.
 
     A refactor that shared one boost helper between them silently changed this,
@@ -2043,33 +2043,25 @@ def test_the_vector_path_boosts_a_project_match_by_one_and_a_half(monkeypatch, t
     """
     import search_memory
 
-    rows = [
-        {"chunk_id": "a", "chunk_order": 0, "project": "demo"},
-        {"chunk_id": "b", "chunk_order": 1, "project": "other"},
-    ]
-
-    class _Rows(list):
-        def fetchall(self):
-            return list(self)
-
-    class _Connection:
-        row_factory = None
-
-        def execute(self, *_args, **_kwargs):
-            return _Rows(rows)
-
-    monkeypatch.setattr(search_memory, "_generation_filters", lambda **_kwargs: ("", ()))
-    monkeypatch.setattr(
-        search_memory,
-        "_generation_sqlite_guard",
-        lambda *_args, **_kwargs: nullcontext(),
-    )
-    monkeypatch.setattr(
-        search_memory, "_generation_result", lambda row, _gen: dict(row)
-    )
+    connection = sqlite3.connect(":memory:")
+    connection.row_factory = sqlite3.Row
+    columns = [name.strip() for name in search_memory._GENERATION_CHUNK_COLUMNS.split(",")]
+    connection.execute(f"CREATE TABLE chunks ({', '.join(columns)})")
+    for order, (chunk_id, project) in enumerate((("a", "demo"), ("b", "other"))):
+        row = {
+            "chunk_id": chunk_id,
+            "chunk_order": order,
+            "project": project,
+            "source_path": f"knowledge/notes/{chunk_id}.md",
+            "heading_ancestry": "[]",
+        }
+        connection.execute(
+            f"INSERT INTO chunks VALUES ({', '.join('?' * len(columns))})",
+            [row.get(name) for name in columns],
+        )
 
     scored = search_memory._vector_scored_rows(
-        _Connection(),
+        connection,
         [0.4, 0.4],
         "gen-1",
         scope="all",

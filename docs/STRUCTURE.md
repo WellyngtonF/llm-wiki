@@ -40,6 +40,8 @@ llm-wiki/                          ← vault root (= $LLM_WIKI_ROOT)
 │   ├── schemas/                      transaction/queue/compile/archive/claim schemas
 │   ├── reranker.py                  cross-encoder reranker: bge-reranker-v2-m3, int8, on by default (2026-09-10)
 │   ├── reranker_metal.py            the same model on Apple's GPU, in less memory (ADR 0017)
+│   ├── mlx_models.py                the shared server's two models on a Mac, without PyTorch (ADR 0018)
+│   ├── model_cache.py               finds a pinned model file in the local cache, without its library
 │   ├── idle_release.py              releases a large thing after a quiet period (ADR 0017)
 │   ├── install_models.py            fetch and verify the two pinned models (the one network step for weights)
 │   ├── access_tracking.py           explicit telemetry promotion + decay stats
@@ -47,7 +49,7 @@ llm-wiki/                          ← vault root (= $LLM_WIKI_ROOT)
 │   ├── reflection.py                v4.0: A-MEM page consolidation
 │   ├── mcp_server.py                v4.0: MCP server (13 task-shaped tools, stdio)
 │   ├── mcp_stdio.py                 stdio transport on private fds; the loop starts no thread
-│   ├── mcp_http.py                  one shared MCP server over loopback HTTP (ADR 0008, 0016)
+│   ├── mcp_http.py                  one shared MCP server over loopback HTTP (ADR 0008, 0016, 0018)
 │   ├── mcp_endpoint.py              where the shared server listens; stop and restart it
 │   ├── install_mcp_http_agent.py    macOS LaunchAgent for the shared server (ADR 0013)
 │   ├── integration_adapter.py       v4.x: thin native lifecycle adapter

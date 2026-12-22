@@ -123,3 +123,33 @@ def test_a_large_cosine_gap_still_wins(connection: sqlite3.Connection) -> None:
     ranked = _scored(connection, [0.95, 0.40])
 
     assert ranked[0]["path"] == _COMMENTARY
+
+
+def test_only_the_admitted_chunks_are_built_and_they_are_the_best(
+    connection: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The text of a chunk nobody will see is not read into Python."""
+    everything = _scored(connection, [0.875, 0.828])
+    built = []
+    whole = search_memory._generation_result
+    monkeypatch.setattr(
+        search_memory,
+        "_generation_result",
+        lambda row, generation: built.append(row["chunk_id"]) or whole(row, generation),
+    )
+
+    admitted = search_memory._vector_scored_rows(
+        connection,
+        [0.875, 0.828],
+        "generation-test",
+        scope="all",
+        since=None,
+        as_of=None,
+        project=None,
+        deadline=None,
+        cancelled=None,
+        admitted=1,
+    )
+
+    assert admitted == everything[:1]
+    assert built == ["chunk-1"]

@@ -3249,6 +3249,10 @@ def _remove_temporary_publication(temporary: Path) -> None:
 
 _STAGED_PRUNE_MARK = ".pruning-"
 
+# Transactions whose images are retired under one commit. A night retires about
+# 1 500, and each commit of the ledger waits for the disk twice.
+_PRUNE_BATCH = 64
+
 
 def _staged_prune_owner(name: str) -> str:
     """`.<id>.pruning-<uuid>` names the transaction whose images it holds."""
@@ -7577,10 +7581,16 @@ class MarkdownCoordinator:
         pruned = 0
         with self.writer_gate():
             self._recover_interrupted_prunes()
-            for row in self._prunable_rows():
-                self._require_operation_active(deadline, cancelled)
-                if _parse_timestamp(row["updated_at"]) < cutoff:
-                    pruned += self._prune_one(row, deadline, cancelled)
+            expired = [
+                row["id"]
+                for row in self._prunable_rows()
+                if _parse_timestamp(row["updated_at"]) < cutoff
+                and (self.transaction_root / row["id"]).exists()
+            ]
+            for start in range(0, len(expired), _PRUNE_BATCH):
+                batch = expired[start : start + _PRUNE_BATCH]
+                self._prune_batch(batch, deadline, cancelled)
+                pruned += len(batch)
         return pruned
 
     def _recover_interrupted_prunes(self) -> None:
@@ -7598,8 +7608,9 @@ class MarkdownCoordinator:
 
     def _restore_staged_prune(self, staged: Path) -> None:
         """The images go back where the row still says they are; a live one wins."""
-        artifact_root = self.transaction_root / _staged_prune_owner(staged.name)
-        if artifact_root.exists():
+        owner = _staged_prune_owner(staged.name)
+        artifact_root = self.transaction_root / owner
+        if artifact_root.exists() or self._artifacts_marked_pruned(owner):
             self._remove_artifacts(staged)
             return
         staged.replace(artifact_root)
@@ -7614,32 +7625,44 @@ class MarkdownCoordinator:
                 )
             )
 
-    def _prune_one(
+    def _artifacts_marked_pruned(self, transaction_id: str) -> bool:
+        """The prune died after its commit: only the removal was left to do."""
+        with self._connect() as database:
+            row = database.execute(
+                'SELECT artifacts_pruned_at FROM "transaction" WHERE id = ?',
+                (transaction_id,),
+            ).fetchone()
+        return row is not None and row["artifacts_pruned_at"] is not None
+
+    def _prune_batch(
         self,
-        row: sqlite3.Row,
+        transaction_ids: list[str],
         deadline: float,
         cancelled: Callable[[], bool] | None,
-    ) -> int:
+    ) -> None:
         """The images are staged aside first, so a failure can put them back."""
-        artifact_root = self.transaction_root / row["id"]
-        if not artifact_root.exists():
-            return 0
-        staged_root = self.transaction_root / (
-            f".{row['id']}{_STAGED_PRUNE_MARK}{uuid.uuid4().hex}"
-        )
-        artifact_root.replace(staged_root)
+        staged: list[tuple[Path, Path]] = []
         try:
+            for transaction_id in transaction_ids:
+                self._require_operation_active(deadline, cancelled)
+                artifact_root = self.transaction_root / transaction_id
+                staged_root = self.transaction_root / (
+                    f".{transaction_id}{_STAGED_PRUNE_MARK}{uuid.uuid4().hex}"
+                )
+                artifact_root.replace(staged_root)
+                staged.append((staged_root, artifact_root))
             self._require_operation_active(deadline, cancelled)
-            self._mark_artifacts_pruned(row["id"], deadline, cancelled)
+            self._mark_artifacts_pruned(transaction_ids, deadline, cancelled)
         except BaseException:
-            staged_root.replace(artifact_root)
+            for staged_root, artifact_root in staged:
+                staged_root.replace(artifact_root)
             raise
-        self._remove_artifacts(staged_root)
-        return 1
+        for staged_root, _artifact_root in staged:
+            self._remove_artifacts(staged_root)
 
     def _mark_artifacts_pruned(
         self,
-        transaction_id: str,
+        transaction_ids: list[str],
         deadline: float,
         cancelled: Callable[[], bool] | None,
     ) -> None:
@@ -7647,9 +7670,10 @@ class MarkdownCoordinator:
             database,
             before_commit=lambda: self._require_operation_active(deadline, cancelled),
         ):
-            database.execute(
+            pruned_at = _now()
+            database.executemany(
                 'UPDATE "transaction" SET artifacts_pruned_at = ? WHERE id = ?',
-                (_now(), transaction_id),
+                [(pruned_at, transaction_id) for transaction_id in transaction_ids],
             )
 
     def deletion_blockers(self) -> list[dict[str, str]]:

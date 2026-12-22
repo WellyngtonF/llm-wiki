@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib.util
 import json
 import sys
 from collections.abc import Sequence
@@ -25,6 +26,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import model_cache  # noqa: E402
 from embedding_model import (  # noqa: E402
     EMBEDDING_MODEL,
     EMBEDDING_MODEL_REVISION,
@@ -165,9 +167,18 @@ def ensure(model: PinnedModel, hub, *, download: bool) -> dict:
     return _verified_download(model, hub)
 
 
-def missing_models(hub) -> list[PinnedModel]:
+def models_expected() -> bool:
+    """Whether the semantic extra is installed, without the cost of importing it."""
+    return importlib.util.find_spec("huggingface_hub") is not None
+
+
+def missing_models() -> list[PinnedModel]:
     """The pinned models whose weights are not in the cache; a cheap probe."""
-    return [model for model in pinned_models() if cached_weights(model, hub) is None]
+    return [
+        model
+        for model in pinned_models()
+        if model_cache.cached_file(model.repo_id, model.revision, WEIGHTS_FILE) is None
+    ]
 
 
 def _parser() -> argparse.ArgumentParser:
