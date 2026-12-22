@@ -113,7 +113,18 @@ def _thread_line(line: str) -> bool:
     return line.startswith("- ") and len(line) > 3
 
 
-def _find_last_decision(slug: str | None = None) -> dict | None:
+# Every note and its text, read once for all the sections of one advisory.
+_Pages = list[tuple[Path, str]]
+
+
+def _read_pages() -> _Pages:
+    if not KNOWLEDGE.exists():
+        return []
+    texts = ((path, _read_text_or_none(path)) for path in KNOWLEDGE.rglob("*.md"))
+    return [(path, text) for path, text in texts if text is not None]
+
+
+def _find_last_decision(slug: str | None = None, pages: _Pages | None = None) -> dict | None:
     """Find the most recent decision page (optionally filtered by project).
 
     The compiler writes decisions FLAT under knowledge/notes/ (not in a
@@ -124,32 +135,24 @@ def _find_last_decision(slug: str | None = None) -> dict | None:
     callers (e.g. L1 tier lookup) can key caches by source hash per the
     Task 15 cache contract.
     """
-    if not KNOWLEDGE.exists():
+    pages = _read_pages() if pages is None else pages
+    decisions = [
+        (timestamp, md, content)
+        for md, content in pages
+        if (timestamp := _decision_day(content, slug)) is not None
+    ]
+    if not decisions:
         return None
-    candidates = _decision_entries(slug)
-    if not candidates:
-        return None
-    candidates.sort(key=lambda x: x["timestamp"], reverse=True)
-    return candidates[0]
+    timestamp, md, content = max(decisions, key=lambda decision: decision[0])
+    return _decision_record(md, content, timestamp)
 
 
-def _decision_entries(slug: str | None) -> list[dict]:
-    entries = []
-    for md in KNOWLEDGE.rglob("*.md"):
-        entry = _decision_entry(md, slug)
-        if entry is not None:
-            entries.append(entry)
-    return entries
-
-
-def _decision_entry(md: Path, slug: str | None) -> dict | None:
-    content = _read_text_or_none(md)
-    if content is None:
-        return None
+def _decision_day(content: str, slug: str | None) -> str | None:
+    """The day of an active decision of this project; None for any other page."""
     timestamp = _active_decision_timestamp(content)
     if timestamp is None or not _in_project(content, slug):
         return None
-    return _decision_record(md, content, timestamp)
+    return timestamp[:10]
 
 
 def _is_decision(content: str) -> bool:
@@ -178,7 +181,7 @@ def _decision_record(md: Path, content: str, timestamp: str) -> dict:
     return {
         "title": _h1_title(content, md.stem),
         "summary": _summary(content, 100),
-        "timestamp": timestamp[:10],
+        "timestamp": timestamp,
         "path": md.relative_to(ROOT).as_posix(),
         "slug": md.stem,
         "logical_path": md.relative_to(KNOWLEDGE).as_posix(),
@@ -233,23 +236,19 @@ def _listed_finding(line: str) -> bool:
 _STOP_WORDS = frozenset({"the", "a", "an", "for", "of", "to", "in", "and", "with"})
 
 
-def _find_cross_project_insights(slug: str) -> list[str]:
+def _find_cross_project_insights(slug: str, pages: _Pages) -> list[str]:
     """Find knowledge pages in OTHER projects that share concepts with this project."""
-    if not KNOWLEDGE.exists():
-        return []
-    project_titles, other_pages = _project_pages(slug)
+    project_titles, other_pages = _project_pages(slug, pages)
     insights = [_shared_title_insight(other, project_titles) for other in other_pages[:20]]  # limit scan
     return [insight for insight in insights if insight is not None][:3]
 
 
-def _project_pages(slug: str) -> tuple[set[str], list[dict]]:
+def _project_pages(slug: str, pages: _Pages) -> tuple[set[str], list[dict]]:
     """(lower-cased H1 titles of this project's pages, title and project of other projects' pages)."""
     project_titles: set[str] = set()
     other_pages: list[dict] = []
-    for md in sorted(KNOWLEDGE.rglob("*.md")):
-        content = _read_text_or_none(md)
-        if content is not None:
-            _classify_page(md, content, slug, project_titles, other_pages)
+    for md, content in sorted(pages):
+        _classify_page(md, content, slug, project_titles, other_pages)
     return project_titles, other_pages
 
 
@@ -273,19 +272,15 @@ def _shared_title_insight(other: dict, project_titles: set[str]) -> str | None:
     return None
 
 
-def _find_stale_pages() -> int:
+def _find_stale_pages(pages: _Pages) -> int:
     """Count pages older than 90 days without supersede."""
     cutoff = (datetime.now().timestamp()) - (90 * 86400)
-    if not KNOWLEDGE.exists():
-        return 0
-    return sum(1 for md in KNOWLEDGE.rglob("*.md") if _stale(md, cutoff))
+    return sum(1 for md, content in pages if _stale(md, content, cutoff))
 
 
-def _stale(md: Path, cutoff: float) -> bool:
-    content = _read_text_or_none(md)
-    if content is None or _fm_field(content, STATUS_RE) == "superseded":
-        return False
-    return md.stat().st_mtime < cutoff
+def _stale(md: Path, content: str, cutoff: float) -> bool:
+    # The age first: most pages are recent, and it is the cheaper question.
+    return md.stat().st_mtime < cutoff and _active_page(content)
 
 
 def build_advisory(slug: str | None = None, max_chars: int = 800, use_llm: bool = False) -> str:
@@ -359,33 +354,28 @@ def _clipped(text: str, max_chars: int) -> str:
 
 def build_advisory_refresh() -> str:
     """Return a roughly 50-token mid-session vault health refresh."""
-    pages = _active_page_count()
-    stale = _find_stale_pages()
+    pages = _read_pages()
+    active = sum(1 for _path, content in pages if _active_page(content))
+    stale = _find_stale_pages(pages)
     return (
-        f"Memory refresh: {pages} pages indexed; {stale} stale. "
+        f"Memory refresh: {active} pages indexed; {stale} stale. "
         "Use durable pages first and verify stale claims before relying on them."
     )
 
 
-def _active_page_count() -> int:
-    if not KNOWLEDGE.exists():
-        return 0
-    return sum(1 for path in KNOWLEDGE.rglob("*.md") if _active_page(path))
-
-
-def _active_page(path: Path) -> bool:
-    content = _read_text_or_none(path)
-    return content is not None and _fm_field(content, STATUS_RE) != "superseded"
+def _active_page(content: str) -> bool:
+    return _fm_field(content, STATUS_RE) != "superseded"
 
 
 def _build_rule_based_advisory(slug: str | None, max_chars: int) -> str:
     """Build the fast rule-based advisory (no LLM)."""
+    pages = _read_pages()
     parts = [
         *_open_threads_section(slug),  # 1. Open threads (most actionable)
-        *_last_decision_section(slug),  # 2. Last decision
+        *_last_decision_section(slug, pages),  # 2. Last decision
         *_lint_section(),  # 3. Potential contradictions
-        *_insights_section(slug),  # 4. Cross-project insights
-        *_stale_section(),  # 5. Stale page count (gentle nudge)
+        *_insights_section(slug, pages),  # 4. Cross-project insights
+        *_stale_section(pages),  # 5. Stale page count (gentle nudge)
     ]
     if not parts:
         return ""
@@ -405,8 +395,8 @@ def _open_threads_section(slug: str | None) -> list[str]:
     return _bullet_section(f"**Open threads ({len(threads)}):**", threads)
 
 
-def _last_decision_section(slug: str | None) -> list[str]:
-    last = _find_last_decision(slug)
+def _last_decision_section(slug: str | None, pages: _Pages) -> list[str]:
+    last = _find_last_decision(slug, pages)
     if not last:
         return []
     return [f"**Last decision** ({last['timestamp']}):", _decision_line(last), ""]
@@ -439,14 +429,14 @@ def _lint_section() -> list[str]:
     return _bullet_section(f"**Lint alerts ({len(contradictions)}):**", contradictions)
 
 
-def _insights_section(slug: str | None) -> list[str]:
+def _insights_section(slug: str | None, pages: _Pages) -> list[str]:
     if not slug:
         return []
-    return _bullet_section("**Cross-project insights:**", _find_cross_project_insights(slug))
+    return _bullet_section("**Cross-project insights:**", _find_cross_project_insights(slug, pages))
 
 
-def _stale_section() -> list[str]:
-    stale = _find_stale_pages()
+def _stale_section(pages: _Pages) -> list[str]:
+    stale = _find_stale_pages(pages)
     if stale > 5:
         return [f"**Vault health:** {stale} pages older than 90 days — consider archiving."]
     return []

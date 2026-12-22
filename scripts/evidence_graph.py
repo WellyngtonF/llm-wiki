@@ -74,7 +74,7 @@ PROGRESS_OPCODES = 1000
 MAX_VALIDATION_ROWS = 1_000_000
 MAX_SOURCE_MANIFEST_BYTES = 256 * 1024 * 1024
 
-_SHA256 = frozenset("0123456789abcdef")
+_SHA256 = re.compile(r"[0-9a-f]{64}")
 _NODE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/#@+\-]{0,511}")
 _CONFIDENCE = frozenset({"high", "medium", "low"})
 _AUTHORITY = frozenset({"user", "web", "ai-derived", "inferred"})
@@ -358,7 +358,7 @@ def _text(value: object, label: str, *, maximum: int = 4096, optional: bool = Fa
 
 
 def _digest(value: object, label: str) -> str:
-    if not isinstance(value, str) or len(value) != 64 or any(c not in _SHA256 for c in value):
+    if not isinstance(value, str) or _SHA256.fullmatch(value) is None:
         raise ValueError(f"{label} must be a lowercase SHA-256 hash")
     return value
 

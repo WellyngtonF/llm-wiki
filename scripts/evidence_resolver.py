@@ -8,7 +8,7 @@ import os
 import re
 import stat
 from collections import OrderedDict
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from datetime import date, datetime
 from pathlib import Path
@@ -1173,11 +1173,32 @@ def _slice_offsets(content: bytes) -> list[int]:
     return sorted(offsets)
 
 
+class _SliceEnds(NamedTuple):
+    """Every place a slice of one day could have ended, ascending.
+
+    `entries` holds, for each end, the first entry start that makes it one. It is
+    ascending too, so a bound on the entry is a bound on the position here.
+    """
+
+    ends: list[int]
+    entries: list[int]
+
+
+def _slice_ends(content: bytes, offsets: Iterable[int]) -> _SliceEnds:
+    first_entry: dict[int, int] = {}
+    for offset in offsets:
+        for end in _entry_ends(content, offset):
+            first_entry.setdefault(end, offset)
+    first_entry.pop(len(content), None)
+    ends = sorted(first_entry)
+    return _SliceEnds(ends, [first_entry[end] for end in ends])
+
+
 def _slice_boundaries(
     content: bytes,
     start: int,
     *,
-    offsets: list[int] | None = None,
+    known: _SliceEnds | None = None,
     stop: int | None = None,
 ) -> list[int]:
     """Where a historical slice beginning at `start` could have ended.
@@ -1188,21 +1209,17 @@ def _slice_boundaries(
     piece known to be short, and the end of the file then counts only inside it.
 
     Sorted and deduplicated because `_hash_slices` hashes forward from one
-    candidate to the next and needs them ascending. `offsets` must be ascending
-    too, as `_slice_offsets` returns them: the scan starts after `start` by
-    bisection and ends at the first offset past `stop`, instead of walking the
-    whole day for every candidate start (2026-11-13: a lint of this vault spent
-    51 of its 77 s here).
+    candidate to the next and needs them ascending. The ends of a day are the
+    same for every start, so they are found once and cut here by bisection
+    (2026-11-13: a lint of this vault spent 51 of its 77 s walking them again).
     """
-    ordered = _slice_offsets(content) if offsets is None else offsets
-    ends: set[int] = set()
-    for offset in ordered[bisect.bisect_right(ordered, start) :]:
-        if stop is not None and offset > stop:
-            break
-        ends.update(end for end in _entry_ends(content, offset) if end > start)
-    ends.discard(len(content))
+    if known is None:
+        known = _slice_ends(content, _slice_offsets(content))
+    first = bisect.bisect_right(known.ends, start)
+    last = len(known.ends) if stop is None else bisect.bisect_right(known.entries, stop)
+    last = min(last, first + MAX_EVIDENCE_SLICE_CANDIDATES - 1)
     tail = [len(content)] if stop is None or len(content) <= stop else []
-    return [*sorted(ends)[: MAX_EVIDENCE_SLICE_CANDIDATES - 1], *tail]
+    return [*known.ends[first:last], *tail]
 
 
 def _finer_piece_scans(content: bytes, skip: set[int]) -> list[tuple[int, int]]:
@@ -1230,7 +1247,7 @@ def _hash_slices(
     start: int,
     index: dict[bytes, int],
     *,
-    offsets: list[int],
+    known: _SliceEnds,
     stop: int | None = None,
 ) -> None:
     """Record what every candidate slice beginning at `start` hashes to.
@@ -1240,7 +1257,7 @@ def _hash_slices(
     """
     running = hashlib.sha256()
     cursor = start
-    for boundary in _slice_boundaries(content, start, offsets=offsets, stop=stop):
+    for boundary in _slice_boundaries(content, start, known=known, stop=stop):
         running.update(content[cursor:boundary])
         cursor = boundary
         index.setdefault(running.digest()[:_SLICE_KEY_BYTES], start << 32 | boundary)
@@ -1281,11 +1298,11 @@ def _index_slices(content: bytes) -> dict[bytes, int]:
     starts = sorted({start for start, _end in (
         *_marker_part_bounds(content), *_daily_part_bounds(content)
     )})
-    offsets = _slice_offsets(content)
+    known = _slice_ends(content, _slice_offsets(content))
     for start in starts:
-        _hash_slices(content, start, index, offsets=offsets)
+        _hash_slices(content, start, index, known=known)
     for start, stop in _finer_piece_scans(content, set(starts)):
-        _hash_slices(content, start, index, offsets=offsets, stop=stop)
+        _hash_slices(content, start, index, known=known, stop=stop)
     return index
 
 

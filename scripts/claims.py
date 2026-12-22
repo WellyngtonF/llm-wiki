@@ -682,6 +682,11 @@ def _evidence_literal(span: bytes) -> str:
 def validate_claim_record(record: object) -> None:
     validate_schema({"schema_version": "claim-ledger/v1", "claims": [record]}, LEDGER_SCHEMA)
     assert isinstance(record, Mapping)
+    _require_claim_meaning(record)
+
+
+def _require_claim_meaning(record: Mapping[str, object]) -> None:
+    """What the schema cannot say, of a record that already passed it."""
     _require_canonical_semantics(record)
     evidence = record["evidence"]
     assert isinstance(evidence, Mapping)
@@ -734,7 +739,7 @@ def parse_claim_ledger(content: bytes) -> dict[str, object] | None:
     validate_schema(ledger, LEDGER_SCHEMA)
     _require_unique_ledger_ids(ledger["claims"])
     for record in ledger["claims"]:
-        validate_claim_record(record)
+        _require_claim_meaning(record)
     return ledger
 
 

@@ -10,6 +10,7 @@ import math
 import re
 import time
 from bisect import bisect_left
+from collections import deque
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from functools import lru_cache
@@ -1464,20 +1465,36 @@ class _Collector:
             _module_name(source.record.relative_path),
             self.source_modules[source.record.logical_id],
         )
-        aliases = self._import_aliases(ctx, tree)
-        parent = self._parent_map(tree)
-        for node in ast.walk(tree):
+        aliases, sites = self._imports_and_edge_sites(ctx, tree)
+        for node, owner in sites:
             self.check_stop()
-            if isinstance(node, (ast.ClassDef, ast.Call)):
-                self._python_node_edges(ctx, node, aliases, parent)
+            self._python_node_edges(ctx, node, aliases, owner)
 
-    def _import_aliases(self, ctx: _PythonFile, tree: ast.Module) -> dict[str, tuple[str, str]]:
+    def _imports_and_edge_sites(
+        self, ctx: _PythonFile, tree: ast.Module
+    ) -> tuple[dict[str, tuple[str, str]], list[tuple[ast.AST, ast.AST | None]]]:
+        """One breadth-first walk, in `ast.walk` order.
+
+        Answers every import alias of the file, and every class and call with the
+        function around it. An import may come after a call that uses it, so the
+        calls are resolved only once the walk is over.
+        """
         aliases: dict[str, tuple[str, str]] = {}
-        for node in ast.walk(tree):
+        sites: list[tuple[ast.AST, ast.AST | None]] = []
+        waiting: deque[tuple[ast.AST, ast.AST | None]] = deque([(tree, None)])
+        while waiting:
             self.check_stop()
-            if isinstance(node, (ast.Import, ast.ImportFrom)):
+            node, owner = waiting.popleft()
+            if isinstance(node, (ast.ClassDef, ast.Call)):
+                sites.append((node, owner))
+            elif isinstance(node, (ast.Import, ast.ImportFrom)):
                 self._record_import(ctx, node, aliases)
-        return aliases
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                owner = node
+            for child in ast.iter_child_nodes(node):
+                if child._fields:
+                    waiting.append((child, owner))
+        return aliases, sites
 
     def _record_import(
         self, ctx: _PythonFile, node: ast.AST, aliases: dict[str, tuple[str, str]]
@@ -1530,25 +1547,17 @@ class _Collector:
             return submodule, ""
         return imported_module, name
 
-    def _parent_map(self, tree: ast.Module) -> dict[int, ast.AST]:
-        parent: dict[int, ast.AST] = {}
-        for candidate in ast.walk(tree):
-            self.check_stop()
-            for child in ast.iter_child_nodes(candidate):
-                parent[id(child)] = candidate
-        return parent
-
     def _python_node_edges(
         self,
         ctx: _PythonFile,
         node: ast.AST,
         aliases: Mapping[str, tuple[str, str]],
-        parent: Mapping[int, ast.AST],
+        owner: ast.AST | None,
     ) -> None:
         if isinstance(node, ast.ClassDef):
             self._inheritance_edges(ctx, node, aliases)
         if isinstance(node, ast.Call) and not self._is_route_decorator(node):
-            self._call_edges(ctx, node, aliases, parent)
+            self._call_edges(ctx, node, aliases, owner)
 
     def _inheritance_edges(
         self, ctx: _PythonFile, node: ast.ClassDef, aliases: Mapping[str, tuple[str, str]]
@@ -1568,9 +1577,8 @@ class _Collector:
         ctx: _PythonFile,
         node: ast.Call,
         aliases: Mapping[str, tuple[str, str]],
-        parent: Mapping[int, ast.AST],
+        owner: ast.AST | None,
     ) -> None:
-        owner = self._enclosing_node(node, parent)
         source_node_id = self.node_ast.get(id(owner), ctx.module_id) if owner else ctx.module_id
         span = ctx.span(node)
         targets = self._resolve_expression(node.func, ctx.module_name, aliases, owner)
@@ -2135,15 +2143,6 @@ class _Collector:
             for node_id in self.python_scopes.get((module_name, f"{module_name}.{name}", attr), ())
             if self.nodes[node_id]["metadata"].get("owner", "").endswith(name)
         ]
-
-    @staticmethod
-    def _enclosing_node(node: ast.AST, parent: Mapping[int, ast.AST]) -> ast.AST | None:
-        current = parent.get(id(node))
-        while current is not None:
-            if isinstance(current, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                return current
-            current = parent.get(id(current))
-        return None
 
     def _is_route_decorator(self, node: ast.Call) -> bool:
         """A call is a route decorator exactly when a route was minted for it.

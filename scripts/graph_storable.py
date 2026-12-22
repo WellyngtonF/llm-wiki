@@ -15,7 +15,6 @@ import math
 from collections.abc import Mapping
 
 MAX_IDENTITY_KEY_CHARS = 4096
-_UNSTORABLE_CHARACTERS = frozenset("\x00\r\n")
 
 
 def valid_graph_text(value: object, maximum: int) -> bool:
@@ -23,7 +22,9 @@ def valid_graph_text(value: object, maximum: int) -> bool:
         isinstance(value, str)
         and bool(value)
         and len(value) <= maximum
-        and _UNSTORABLE_CHARACTERS.isdisjoint(value)
+        and "\x00" not in value
+        and "\r" not in value
+        and "\n" not in value
     )
 
 

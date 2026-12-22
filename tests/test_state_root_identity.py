@@ -93,3 +93,22 @@ def test_trimming_stops_when_nothing_is_left_to_evict(monkeypatch):
     monkeypatch.setattr(memory_state, "MAX_STATE_TARGET_BYTES", 8)
 
     assert memory_state.trim_state_to_budget({"only": "x" * 100}) == 0
+
+
+def test_an_oversized_state_is_trimmed_before_it_is_written(tmp_path, monkeypatch):
+    import json
+
+    import memory_state
+
+    monkeypatch.setattr(memory_state, "MAX_STATE_TARGET_BYTES", 4096)
+    monkeypatch.setattr(memory_state, "STATE_DIR", tmp_path)
+    monkeypatch.setattr(memory_state, "STATE_FILE", tmp_path / "state.json")
+
+    memory_state.save_state({"note": "é"})
+    assert json.loads((tmp_path / "state.json").read_text("utf-8")) == {"note": "é"}
+
+    memory_state.save_state(
+        {"tool_capture_dedupe": {f"key-{i}": "x" * 200 for i in range(64)}, "note": "kept"}
+    )
+    assert (tmp_path / "state.json").stat().st_size <= 4096
+    assert json.loads((tmp_path / "state.json").read_text("utf-8"))["note"] == "kept"

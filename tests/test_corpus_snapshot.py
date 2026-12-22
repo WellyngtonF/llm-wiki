@@ -1066,3 +1066,70 @@ def test_a_doc_ranks_below_a_compiled_page_and_below_code() -> None:
 
     assert provenance.type_weight("doc") < provenance.DEFAULT_TYPE_WEIGHT
     assert provenance.type_weight("doc") < provenance.type_weight("decision")
+
+
+def test_an_unchanged_page_is_split_once_and_a_changed_one_again(vault: Path, monkeypatch):
+    import corpus_snapshot
+
+    monkeypatch.setattr(corpus_snapshot, "_remembered_chunks", corpus_snapshot.OrderedDict())
+    monkeypatch.setattr(corpus_snapshot, "_remembered_chars", 0)
+    split = []
+    chunks = corpus_snapshot._chunks
+
+    def counted(record, *arguments, **options):
+        split.append(record.relative_path)
+        return chunks(record, *arguments, **options)
+
+    monkeypatch.setattr(corpus_snapshot, "_chunks", counted)
+    for name in ("a", "b"):
+        write(vault / f"knowledge/notes/{name}.md", page(f"# {name}\nText.\n", type="concept"))
+
+    first = corpus_snapshot.collect_corpus(vault)
+    again = corpus_snapshot.collect_corpus(vault)
+    assert (again.chunks, again.corpus_sha256) == (first.chunks, first.corpus_sha256)
+    assert sorted(split) == ["knowledge/notes/a.md", "knowledge/notes/b.md"]
+
+    write(vault / "knowledge/notes/a.md", page("# a\nOther.\n", type="concept"))
+    changed = corpus_snapshot.collect_corpus(vault)
+    assert split[2:] == ["knowledge/notes/a.md"]
+    assert any("Other." in chunk.text for chunk in changed.chunks)
+    assert not any("Text." in c.text for c in changed.chunks if c.source_path.endswith("a.md"))
+
+
+def test_the_remembered_chunks_stay_inside_their_bound(vault: Path, monkeypatch):
+    import corpus_snapshot
+
+    monkeypatch.setattr(corpus_snapshot, "_remembered_chunks", corpus_snapshot.OrderedDict())
+    monkeypatch.setattr(corpus_snapshot, "_remembered_chars", 0)
+    monkeypatch.setattr(corpus_snapshot, "REMEMBERED_CHUNK_CHARS", 150)
+    for name in "abcdef":
+        write(vault / f"knowledge/notes/{name}.md", page(f"# {name}\n{'x' * 60}\n", type="concept"))
+
+    first = corpus_snapshot.collect_corpus(vault)
+
+    kept = sum(map(corpus_snapshot._chunk_chars, corpus_snapshot._remembered_chunks.values()))
+    assert 0 < kept == corpus_snapshot._remembered_chars <= 150
+    assert corpus_snapshot.collect_corpus(vault).chunks == first.chunks
+
+
+def test_a_capture_without_chunks_names_the_same_sources(vault: Path):
+    write(vault / "knowledge/notes/a.md", page("# a\nText.\n", type="concept"))
+
+    whole = collect_corpus(vault)
+    sources = collect_corpus(vault, chunked=False)
+
+    assert (sources.sources, sources.corpus_sha256) == (whole.sources, whole.corpus_sha256)
+    assert whole.chunks and not sources.chunks
+
+
+@pytest.mark.parametrize(
+    ("text", "language"),
+    [
+        ("", None), ("12 34", None), ("ab", None), ("a-b-c", "en"), ("plain words", "en"),
+        ("память и слова", "ru"), ("記憶の仕組み", "zh"),
+    ],
+)
+def test_the_language_of_a_text(text: str, language: str | None):
+    import corpus_snapshot
+
+    assert corpus_snapshot._infer_language(text) == language

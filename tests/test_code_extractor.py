@@ -955,3 +955,19 @@ def test_remaining_graph_queries_are_store_first_facades(tmp_path, monkeypatch):
     assert code_graph.find_dead_code(tmp_path) == expected["dead"]
     assert code_graph.get_architecture(tmp_path) == expected["architecture"]
     assert code_graph.detect_communities(tmp_path) == expected["communities"]
+
+
+def test_a_call_resolves_through_an_import_written_after_it():
+    from code_extractor import extract_code
+
+    sources = (
+        _source("pkg/target.py", b"def work():\n    pass\n"),
+        _source(
+            "pkg/user.py",
+            b"def run():\n    def inner():\n        return work()\n    return inner\n\n"
+            b"from pkg.target import work\n",
+        ),
+    )
+    result = extract_code(sources, repository_id="repo")
+    inner, work = _node(result, "function", "inner"), _node(result, "function", "work")
+    assert work["node_id"] == _edge_from(result, "CALLS", inner["node_id"])["target_node_id"]

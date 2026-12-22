@@ -92,9 +92,9 @@ def test_asking_whether_a_checkout_is_indexed_does_not_capture_it(
     captured: list[Path] = []
     collect = repository_index._collect
 
-    def watched(directory, roots, deadline):
+    def watched(directory, *arguments, **options):
         captured.append(directory)
-        return collect(directory, roots, deadline)
+        return collect(directory, *arguments, **options)
 
     monkeypatch.setattr(repository_index, "_collect", watched)
 

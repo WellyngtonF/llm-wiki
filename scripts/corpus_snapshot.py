@@ -9,13 +9,16 @@ import json
 import os
 import re
 import stat
+import threading
 import time
 import unicodedata
 from bisect import bisect_left
+from collections import OrderedDict
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from datetime import time as datetime_time
+from itertools import islice
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 
@@ -1746,6 +1749,10 @@ def _script_count(pattern: re.Pattern[str], text: str) -> int:
 
 
 def _infer_language(text: str) -> str | None:
+    if not _CYRILLIC.search(text) and not _HAN.search(text):
+        # Only whether there are three Latin letters matters now, not how many.
+        letters = sum(1 for _ in islice(_LATIN.finditer(text), 3))
+        return "en" if _latin_only(letters, 0, 0) else None
     cyrillic = _script_count(_CYRILLIC, text)
     han = _script_count(_HAN, text)
     latin = _script_count(_LATIN, text)
@@ -2492,6 +2499,48 @@ def _captured_record(
     )
 
 
+# The chunks of pages already split, for a process that captures the same corpus
+# again: a chunk is a function of its key alone. Bounded by their text.
+REMEMBERED_CHUNK_CHARS = 16 * 1024 * 1024
+_remembered_chunks: OrderedDict[tuple, tuple[RetrievalChunk, ...]] = OrderedDict()
+_remembered_chars = 0
+_remembered_lock = threading.Lock()
+
+
+def _page_chunks(
+    record: SourceRecord,
+    metadata: SourceMetadata,
+    content: bytes,
+    searchable_start: int,
+    *,
+    deadline: float,
+    cancelled: Callable[[], bool] | None,
+) -> tuple[RetrievalChunk, ...]:
+    """A Markdown page's chunks, split once per content; the record names its digest."""
+    global _remembered_chars
+    key = (record, metadata, searchable_start, EXTRACTOR_VERSION)
+    with _remembered_lock:
+        known = _remembered_chunks.get(key)
+        if known is not None:
+            _remembered_chunks.move_to_end(key)
+            return known
+    chunks = _chunks(
+        record, metadata, content, searchable_start, deadline=deadline, cancelled=cancelled
+    )
+    with _remembered_lock:
+        if key not in _remembered_chunks:
+            _remembered_chunks[key] = chunks
+            _remembered_chars += _chunk_chars(chunks)
+        while _remembered_chars > REMEMBERED_CHUNK_CHARS:
+            _key, dropped = _remembered_chunks.popitem(last=False)
+            _remembered_chars -= _chunk_chars(dropped)
+    return chunks
+
+
+def _chunk_chars(chunks: tuple[RetrievalChunk, ...]) -> int:
+    return sum(len(chunk.text) for chunk in chunks)
+
+
 class _Capture:
     """Accumulates captured sources and their chunks under the policy limits."""
 
@@ -2500,7 +2549,9 @@ class _Capture:
         policy: SnapshotPolicy,
         deadline: float,
         cancelled: Callable[[], bool] | None,
+        chunked: bool = True,
     ) -> None:
+        self.chunked = chunked
         self.policy = policy
         self.deadline = deadline
         self.cancelled = cancelled
@@ -2545,15 +2596,15 @@ class _Capture:
             candidate, content, metadata, is_markdown, searchable_start, digest
         )
         self.captured.append(CapturedSource(record, metadata, content))
-        source_chunks = _chunks(
-            record,
-            metadata,
-            content,
-            searchable_start,
-            heading_enabled=is_markdown,
-            deadline=self.deadline,
-            cancelled=self.cancelled,
-        )
+        if not self.chunked:
+            return
+        stop = {"deadline": self.deadline, "cancelled": self.cancelled}
+        if is_markdown:
+            source_chunks = _page_chunks(record, metadata, content, searchable_start, **stop)
+        else:
+            source_chunks = _chunks(
+                record, metadata, content, searchable_start, heading_enabled=False, **stop
+            )
         if len(self.chunks) + len(source_chunks) > MAX_CORPUS_CHUNKS:
             raise ValueError("corpus chunk row ceiling exceeded")
         self.chunks.extend(source_chunks)
@@ -2588,9 +2639,10 @@ def _capture(
     policy: SnapshotPolicy,
     deadline: float,
     cancelled: Callable[[], bool] | None,
+    chunked: bool = True,
 ) -> CorpusSnapshot:
     candidates = _discover(vault, policy, deadline)
-    capture = _Capture(policy, deadline, cancelled)
+    capture = _Capture(policy, deadline, cancelled, chunked)
     for candidate in candidates:
         _check_deadline(deadline)
         capture.add(candidate)
@@ -2628,13 +2680,14 @@ def _captured_after_retries(
     policy: SnapshotPolicy,
     deadline: float,
     cancelled: Callable[[], bool] | None,
+    chunked: bool = True,
 ) -> CorpusSnapshot:
     """One capture that describes a real instant, retried while the vault moves."""
     last: CorpusChanged | None = None
     for _ in range(MAX_CAPTURE_PASSES):
         _check_processing_stop(deadline, cancelled)
         try:
-            return _capture(root, policy, deadline, cancelled)
+            return _capture(root, policy, deadline, cancelled, chunked)
         except CorpusChanged as exc:
             last = exc
     raise CorpusChanged(f"corpus never held still for one pass: {last}")
@@ -2658,8 +2711,13 @@ def collect_corpus(
     deadline_seconds: float | None = None,
     coordinator: object | None = None,
     cancelled: Callable[[], bool] | None = None,
+    chunked: bool = True,
 ) -> CorpusSnapshot:
-    """Capture one immutable corpus and reject any change before returning it."""
+    """Capture one immutable corpus and reject any change before returning it.
+
+    With `chunked` false the snapshot carries its sources and no chunks, for a
+    caller that only asks what changed.
+    """
     root = Path(vault).resolve(strict=True)
     if not stat.S_ISDIR(_safe_info(root).st_mode):
         raise ValueError("vault must be a regular directory")
@@ -2686,7 +2744,7 @@ def collect_corpus(
     with gate:
         _check_processing_stop(selected_deadline, cancelled)
         return _captured_after_retries(
-            root, selected_policy, selected_deadline, cancelled
+            root, selected_policy, selected_deadline, cancelled, chunked
         )
 
 

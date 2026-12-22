@@ -3583,8 +3583,19 @@ def _usable_query_vector(query_matrix: object, dimensions: object) -> bool:
     return bool(np.isfinite(query_matrix).all())
 
 
+def _row_norms(matrix: object, deadline, cancelled) -> object:
+    import numpy as np
+
+    norms = np.empty(len(matrix), dtype=np.float32)
+    for start in range(0, len(matrix), 4096):
+        _check_generation_stop(deadline, cancelled)
+        block = matrix[start : start + 4096]
+        norms[start : start + len(block)] = np.linalg.norm(block, axis=1) + 1e-10
+    return norms
+
+
 def _cosine_similarities(
-    matrix: object, query_vector: object, *, deadline, cancelled
+    matrix: object, norms: object, query_vector: object, *, deadline, cancelled
 ) -> object:
     import numpy as np
 
@@ -3594,7 +3605,7 @@ def _cosine_similarities(
         _check_generation_stop(deadline, cancelled)
         block = matrix[start : start + 4096]
         similarities[start : start + len(block)] = (block @ query_vector) / (
-            (np.linalg.norm(block, axis=1) + 1e-10) * query_norm
+            norms[start : start + len(block)] * query_norm
         )
     return similarities
 
@@ -3603,7 +3614,6 @@ def _ordered_chunk_identity(
     connection: sqlite3.Connection, deadline, cancelled
 ) -> list[sqlite3.Row]:
     with _generation_sqlite_guard(connection, deadline, cancelled):
-        connection.row_factory = sqlite3.Row
         return connection.execute(
             "SELECT chunk_id, source_id, source_path, source_sha256 "
             "FROM chunks ORDER BY chunk_order"
@@ -3724,6 +3734,74 @@ def _stored_vectors_are_trustworthy(
     )
 
 
+# The norms of vectors already checked, by the exact artifacts they were read
+# from. Only artifacts whose seal this process has hashed are remembered, so a
+# rewritten file is checked again.
+_VERIFIED_VECTORS_LIMIT = 4
+_verified_norms: dict[tuple, object] = {}
+
+
+def _verified_vectors_key(
+    manifest: Mapping[str, object], directory: Path, model_id: str, model_revision: str
+) -> tuple | None:
+    descriptors = _artifact_descriptors(manifest) or {}
+    observed = []
+    for name in (GENERATION_FTS_ARTIFACT, *GENERATION_VECTOR_ARTIFACTS):
+        path = directory / name
+        key = _seal_observation_key(path, _stat_identity(path.lstat()), descriptors.get(name))
+        if _observed_checksum(key) is None:
+            return None
+        observed.append(key)
+    described = tuple(
+        str(manifest.get(field))
+        for field in (
+            "source_manifest_sha256",
+            "collector_version",
+            "extractor_version",
+            "vector_dimensions",
+        )
+    )
+    return (model_id, model_revision, described, *observed)
+
+
+def _trusted_row_norms(
+    connection: sqlite3.Connection,
+    manifest: dict[str, object],
+    directory: Path,
+    matrix: object,
+    *,
+    model_id: str,
+    model_revision: str,
+    deadline: float | None,
+    cancelled: Callable[[], bool] | None,
+) -> object | None:
+    """Every stored vector's norm, or None when the vectors cannot be trusted."""
+    key = _verified_vectors_key(manifest, directory, model_id, model_revision)
+    norms = _verified_norms.get(key) if key is not None else None
+    if norms is not None:
+        return norms
+    metadata = _read_vector_metadata(directory, deadline, cancelled)
+    ordered = _ordered_chunk_identity(connection, deadline, cancelled)
+    if not _stored_vectors_are_trustworthy(
+        metadata,
+        manifest,
+        ordered,
+        matrix,
+        model_id=model_id,
+        model_revision=model_revision,
+        dimensions=manifest.get("vector_dimensions"),
+        deadline=deadline,
+        cancelled=cancelled,
+    ):
+        return None
+    norms = _row_norms(matrix, deadline, cancelled)
+    if key is not None:
+        if len(_verified_norms) >= _VERIFIED_VECTORS_LIMIT:
+            _verified_norms.clear()
+        _verified_norms[key] = norms
+    return norms
+
+
 def _generation_vector_rows(
     query: str,
     connection: sqlite3.Connection,
@@ -3745,30 +3823,28 @@ def _generation_vector_rows(
     """The scored rows, or None when the stored vectors cannot be trusted."""
     import numpy as np
 
-    metadata = _read_vector_metadata(directory, deadline, cancelled)
+    connection.row_factory = sqlite3.Row
     matrix = np.load(directory / "vectors.npy", mmap_mode="r", allow_pickle=False)
     _check_generation_stop(deadline, cancelled)
-    ordered = _ordered_chunk_identity(connection, deadline, cancelled)
-    dimensions = manifest.get("vector_dimensions")
-    if not _stored_vectors_are_trustworthy(
-        metadata,
+    norms = _trusted_row_norms(
+        connection,
         manifest,
-        ordered,
+        directory,
         matrix,
         model_id=model_id,
         model_revision=model_revision,
-        dimensions=dimensions,
         deadline=deadline,
         cancelled=cancelled,
-    ):
+    )
+    if norms is None:
         return None
     _check_generation_stop(deadline, cancelled)
     query_matrix = np.asarray(_call_generation_embedder(embedder, [query]))
     _check_generation_stop(deadline, cancelled)
-    if not _usable_query_vector(query_matrix, dimensions):
+    if not _usable_query_vector(query_matrix, manifest.get("vector_dimensions")):
         return None
     similarities = _cosine_similarities(
-        matrix, query_matrix[0], deadline=deadline, cancelled=cancelled
+        matrix, norms, query_matrix[0], deadline=deadline, cancelled=cancelled
     )
     results = _vector_scored_rows(
         connection,

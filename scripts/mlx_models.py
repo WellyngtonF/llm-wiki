@@ -16,12 +16,14 @@ SentencePiece file, and the splitting below was checked against theirs.
 from __future__ import annotations
 
 import gc
+import hashlib
 import importlib.util
 import json
 import platform
 import struct
 import sys
 import threading
+from collections import OrderedDict
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
@@ -44,6 +46,12 @@ PAD_MULTIPLE = 32
 # What MLX may keep for reuse between questions. Unbounded, it keeps every size
 # it has ever allocated.
 BUFFER_CACHE_BYTES = 32 << 20
+# MLX computes only when asked, and holds every intermediate until then. Asked
+# every few layers, the reranker's peak falls from 832 to 444 MB; the numbers
+# are the same.
+LAYERS_AT_A_TIME = 4
+# Scores kept for batches already seen, as many as 32 questions send.
+REMEMBERED_BATCHES = 320
 
 START, PAD, END, UNKNOWN = 0, 1, 2, 3
 TRAILING_SPACE = 6
@@ -288,8 +296,10 @@ class _Encoder:
         mask = mx.array(ids != PAD)[:, None, None, :]
         words = mx.array(self._words[ids].astype(numpy.float16))
         rows = self._norm(words + self._positions[: ids.shape[1]])
-        for layer in self._layers:
+        for done, layer in enumerate(self._layers, start=1):
             rows = layer(rows, mask)
+            if done % LAYERS_AT_A_TIME == 0:
+                mx.eval(rows)
         return rows
 
 
@@ -349,17 +359,33 @@ class CrossEncoder:
             self._encoder = _Encoder(weights, config, "roberta.", quantized=True)
             self._dense = _Linear(weights, "classifier.dense", quantized=False)
             self._score = _Linear(weights, "classifier.out_proj", quantized=False)
+        self._remembered: OrderedDict[tuple[int, bytes], list[float]] = OrderedDict()
 
     def logits(self, pairs: Sequence[tuple[str, str]]) -> list[float]:
-        import mlx.core as mx
+        """One score per pair. A batch seen before is answered from memory.
 
+        The same token ids give the same scores, and the scores go when the
+        model does.
+        """
         ids = _padded(
             [pair(self._tokenizer.ids(query), self._tokenizer.ids(text)) for query, text in pairs]
         )
+        batch = (len(pairs), hashlib.sha256(ids.tobytes()).digest())
         with _gpu:
-            first = self._encoder(ids)[:, 0]
-            scores = self._score(mx.tanh(self._dense(first))).astype(mx.float32)
-            return scores.reshape(-1).tolist()
+            known = self._remembered.get(batch)
+            if known is None:
+                known = self._remembered[batch] = self._scored(ids)
+            self._remembered.move_to_end(batch)
+            if len(self._remembered) > REMEMBERED_BATCHES:
+                self._remembered.popitem(last=False)
+            return list(known)
+
+    def _scored(self, ids: Any) -> list[float]:
+        import mlx.core as mx
+
+        first = self._encoder(ids)[:, 0]
+        scores = self._score(mx.tanh(self._dense(first))).astype(mx.float32)
+        return scores.reshape(-1).tolist()
 
 
 def give_memory_back() -> None:

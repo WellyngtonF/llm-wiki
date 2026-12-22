@@ -20,6 +20,7 @@ import hashlib
 import json
 import re
 from collections.abc import Mapping, Sequence
+from functools import lru_cache
 from pathlib import Path
 
 SESSION_EVIDENCE_DIR = "knowledge/raw/sessions"
@@ -257,8 +258,13 @@ def _conversation_lines(entry: Mapping[str, object] | None) -> list[str]:
     return _rendered_entry(entry)
 
 
+@lru_cache(maxsize=1)
 def render_transcript(text: str) -> str:
-    """Render a JSONL transcript as conversation; keep anything else verbatim."""
+    """Render a JSONL transcript as conversation; keep anything else verbatim.
+
+    The last answer is kept: a capture renders the same transcript once for the
+    session's record and once for the classifier.
+    """
     lines = text.splitlines()
     entries = list(map(_decoded_entry, lines))
     if not any(map(_is_conversation, entries)):

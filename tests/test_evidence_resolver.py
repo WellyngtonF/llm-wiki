@@ -446,3 +446,35 @@ def test_only_a_snapshot_resolver_remembers_a_day(vault: Path) -> None:
     assert snapshot.resolve(reference).bytes == b"what was said"
     with pytest.raises(resolver_module.EvidenceResolutionError, match="hash mismatch"):
         live.resolve(reference)
+
+
+def _walked_boundaries(content: bytes, start: int, stop: int | None) -> list[int]:
+    """The definition, walked entry by entry: what the bisection must agree with."""
+    import evidence_resolver
+
+    ends: set[int] = set()
+    for offset in evidence_resolver._slice_offsets(content):
+        if offset <= start or (stop is not None and offset > stop):
+            continue
+        ends.update(end for end in evidence_resolver._entry_ends(content, offset) if end > start)
+    ends.discard(len(content))
+    tail = [len(content)] if stop is None or len(content) <= stop else []
+    limit = evidence_resolver.MAX_EVIDENCE_SLICE_CANDIDATES - 1
+    return [*sorted(ends)[:limit], *tail]
+
+
+@pytest.mark.parametrize("limit", [4, 4096])
+def test_the_ends_of_a_slice_are_the_same_as_walking_the_day(monkeypatch, limit) -> None:
+    import evidence_resolver
+
+    monkeypatch.setattr(evidence_resolver, "MAX_EVIDENCE_SLICE_CANDIDATES", limit)
+    day = _long_day(6, filler=20).replace(b"\n## ", b"\n\n\n\n## ", 3) + b"\n\n"
+    offsets = evidence_resolver._slice_offsets(day)
+    assert len(offsets) > 3
+    places = sorted({0, len(day), *offsets, *(o - 2 for o in offsets if o > 2)})
+    known = evidence_resolver._slice_ends(day, offsets)
+    for start in places:
+        for stop in (None, *places):
+            assert evidence_resolver._slice_boundaries(
+                day, start, known=known, stop=stop
+            ) == _walked_boundaries(day, start, stop), (start, stop)

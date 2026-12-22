@@ -2138,3 +2138,56 @@ class TestASilentFallbackNamesItsCause:
             "ValueError: catalog.sqlite3"
         )
 
+
+
+def test_stored_vectors_are_checked_once_until_a_file_changes(tmp_path, monkeypatch):
+    import search_memory
+
+    np = pytest.importorskip("numpy")
+    monkeypatch.setattr(search_memory, "_CTIME_IS_A_CHANGE_TIME", True)
+    monkeypatch.setattr(search_memory, "_verified_norms", {})
+    search_memory._reset_seal_observations()
+    generation, manifest, catalog = _unregistered_vector_generation(tmp_path)
+    checked = []
+    trustworthy = search_memory._stored_vectors_are_trustworthy
+
+    def counted(*arguments, **options):
+        checked.append(1)
+        return trustworthy(*arguments, **options)
+
+    monkeypatch.setattr(search_memory, "_stored_vectors_are_trustworthy", counted)
+
+    def answered():
+        connection = sqlite3.connect(generation / "search.sqlite3")
+        try:
+            rows = search_memory._generation_vectors_search(
+                "shared", catalog, manifest, connection,
+                embedder=lambda _texts: np.asarray([[1.0, 0.0]], dtype=np.float32),
+                model_id="deterministic/model", model_revision="revision-1",
+                scope="all", limit=5, project=None, since=None, as_of=None,
+            )
+        finally:
+            connection.close()
+        return rows
+
+    def sealed():
+        for item in manifest["artifacts"]:
+            path = generation / item["path"]
+            identity = search_memory._stat_identity(path.lstat())
+            search_memory._record_observed_checksum(
+                search_memory._seal_observation_key(path, identity, item),
+                item["sha256"],
+                racy=False,
+            )
+
+    first = answered()
+    assert answered() == first and len(first) == 2
+    assert len(checked) == 2, "files nobody hashed are checked every time"
+
+    sealed()
+    assert [answered(), answered()] == [first, first]
+    assert len(checked) == 3
+
+    vectors = generation / "vectors.npy"
+    np.save(vectors, np.load(vectors)[:1])
+    assert answered() is None, "a rewritten file is checked again"

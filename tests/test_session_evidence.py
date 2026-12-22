@@ -359,3 +359,20 @@ def test_the_record_reaches_disk_through_the_real_transaction(
     assert path == vault / "knowledge/raw/sessions/2026-08-24/real-write.md"
     assert path.exists()
     assert "why systemd and not cron?" in path.read_text(encoding="utf-8")
+
+
+def test_the_same_transcript_is_rendered_once(monkeypatch):
+    import session_evidence
+
+    session_evidence.render_transcript.cache_clear()
+    decoded = []
+    entry = session_evidence._decoded_entry
+    monkeypatch.setattr(
+        session_evidence, "_decoded_entry", lambda line: decoded.append(line) or entry(line)
+    )
+    one = '{"type": "user", "message": {"role": "user", "content": "one"}}'
+
+    assert session_evidence.render_transcript(one) == session_evidence.render_transcript(one)
+    assert decoded == [one]
+    assert session_evidence.render_transcript("two") == "two"
+    session_evidence.render_transcript.cache_clear()
