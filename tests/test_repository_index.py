@@ -680,6 +680,43 @@ def test_registered_manifests_skip_a_row_whose_bytes_stopped_matching(tmp_path):
     assert identifiers == {"gen-2"}
 
 
+def test_a_second_route_in_an_existing_file_invalidates_its_client(vault, tmp_path):
+    """An unchanged caller can acquire a candidate outside its old dependencies."""
+    import sqlite3
+    from contextlib import closing
+
+    import repository_index
+
+    root, state = vault
+    route = (
+        'from fastapi import FastAPI\napp = FastAPI()\n'
+        '@app.get("/items")\ndef items(): return []\n'
+    )
+    _repository(root, {
+        "src/fastapi.py": "class FastAPI: pass\n",
+        "src/requests.py": "def get(url): pass\n",
+        "src/client.py": 'import requests\nrequests.get("https://example.org/items")\n',
+        "src/a.py": route,
+        "src/b.py": "x = 1\n",
+    })
+
+    def calls(runtime):
+        result = repository_index.index_repository(root, roots=["src"], state_root=runtime)
+        directory = runtime / "cache/evidence-graph/generations" / result["generation_id"]
+        uri = (directory / "evidence.sqlite3").as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True)) as database:
+            return database.execute(
+                "SELECT resolution FROM assertion WHERE edge_type='HTTP_CALLS' "
+                "UNION ALL SELECT reason FROM observation WHERE edge_type='HTTP_CALLS'"
+            ).fetchall()
+
+    assert calls(state) == [("resolved",)]
+    (root / "src/b.py").write_text(route, encoding="utf-8")
+    fresh = calls(tmp_path / "fresh")
+    assert fresh == [("ambiguous_target",)]
+    assert calls(state) == fresh
+
+
 def test_the_vault_reads_its_own_code_generation_not_its_memory_one(vault, tmp_path):
     """The point of the 2026-09-12 decision, end to end.
 

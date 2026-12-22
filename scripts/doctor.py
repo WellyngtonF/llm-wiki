@@ -6719,12 +6719,19 @@ def _partition_evidence(result, state: _PartitionState, check_stop) -> None:
         _record_owner(state, evidence.get("observation_id"), source_id)
 
 
+# A client call names a route by method and path, and any file may declare it. A
+# second one turns a resolved call ambiguous without touching the first.
+_WORKSPACE_WIDE_EDGE = "HTTP_CALLS"
+
+
 def _partition_assertions(result, state: _PartitionState, check_stop) -> None:
     for assertion in result.assertions:
         check_stop()
         owner = state.record_sources[str(assertion["assertion_id"])]
         state.grouped[owner]["assertions"].append(assertion)
         _reference_node(state, assertion["source_node_id"], owner)
+        if assertion["edge_type"] == _WORKSPACE_WIDE_EDGE:
+            state.workspace_sensitive.add(owner)
         target = assertion.get("target_node_id")
         if target is None:
             continue
@@ -6737,6 +6744,8 @@ def _partition_assertions(result, state: _PartitionState, check_stop) -> None:
 def _workspace_sensitive_observation(
     observation: dict, observation_dependencies: dict
 ) -> bool:
+    if observation["edge_type"] == _WORKSPACE_WIDE_EDGE:
+        return True
     if observation["reason"] not in {"missing_dependency", "unresolved_reference"}:
         return False
     return str(observation["observation_id"]) not in observation_dependencies
