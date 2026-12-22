@@ -608,10 +608,18 @@ def _warm_shared_surface() -> None:
     print("warming the retrieval path before serving...", file=sys.stderr)
     started = time.monotonic()
     _run_warmup_query()
+    _release_reranker_until_asked()
     print(
         f"warm after {time.monotonic() - started:.1f}s; now accepting requests",
         file=sys.stderr,
     )
+
+
+def _release_reranker_until_asked() -> None:
+    """The warm-up has recorded what reranking costs; until a question, nobody needs it."""
+    import reranker
+
+    reranker.release_until_asked()
 
 
 def _run_warmup_query() -> None:
@@ -715,7 +723,7 @@ def serve(
     def stop() -> None:
         running["server"].should_exit = True
 
-    search_memory.keep_encoder_on_cpu()
+    search_memory.keep_models_small()
     app = build_app(token=token, host=host, port=port, on_shutdown=stop)
     _announce(host, port, path)
     try:

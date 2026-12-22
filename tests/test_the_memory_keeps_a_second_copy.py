@@ -139,3 +139,38 @@ def test_the_destination_is_outside_the_vault_by_default() -> None:
 
     assert snapshot_knowledge.DEFAULT_SNAPSHOT_ROOT.resolve() != ROOT.resolve()
     assert ROOT.resolve() not in snapshot_knowledge.DEFAULT_SNAPSHOT_ROOT.resolve().parents
+
+
+def test_only_what_changed_is_written_again(tmp_path: Path) -> None:
+    vault = _vault(tmp_path, alpha="first", beta="also")
+    root = tmp_path / "snapshots"
+    snapshot_knowledge.take_snapshot(vault, root)
+    copies = root / "knowledge" / "notes"
+    before = {name: (copies / name).stat().st_ino for name in ("alpha.md", "beta.md")}
+    (vault / "knowledge" / "notes" / "beta.md").write_text("changed", encoding="utf-8")
+
+    snapshot_knowledge.take_snapshot(vault, root)
+
+    assert (copies / "alpha.md").stat().st_ino == before["alpha.md"]
+    assert (copies / "beta.md").read_text(encoding="utf-8") == "changed"
+
+
+def test_a_name_that_changed_kind_is_mirrored_as_what_it_is_now(tmp_path: Path) -> None:
+    vault = _vault(tmp_path, alpha="first")
+    notes = vault / "knowledge" / "notes"
+    (notes / "sub").mkdir()
+    (notes / "sub" / "page.md").write_text("inside", encoding="utf-8")
+    (notes / "alpha.md").chmod(0o444)
+    root = tmp_path / "snapshots"
+    snapshot_knowledge.take_snapshot(vault, root)
+    (notes / "sub" / "page.md").unlink()
+    (notes / "sub").rmdir()
+    (notes / "sub").write_text("a file now", encoding="utf-8")
+    (notes / "alpha.md").unlink()
+    (notes / "alpha.md").mkdir()
+
+    snapshot_knowledge.take_snapshot(vault, root)
+
+    copies = root / "knowledge" / "notes"
+    assert (copies / "sub").read_text(encoding="utf-8") == "a file now"
+    assert (copies / "alpha.md").is_dir()

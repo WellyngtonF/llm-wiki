@@ -937,3 +937,52 @@ def test_the_closed_format_pass_is_decided_once_per_exact_artifact(monkeypatch, 
     monkeypatch.setattr(evidence_graph, "_FORMAT_VALIDATED", set())
     validate(manifest)
     assert len(calls) == 2
+
+
+def test_a_reference_to_a_missing_row_is_refused(tmp_path):
+    import evidence_graph
+
+    _create(tmp_path).close()
+    changes = {
+        "occurrence": "UPDATE occurrence SET source_id='gone' WHERE occurrence_id='occ-caller'",
+        "assertion": "UPDATE assertion SET target_node_id='gone' WHERE assertion_id='call'",
+        "evidence": "UPDATE evidence SET source_id='gone' WHERE assertion_id='call'",
+    }
+    for table, change in changes.items():
+        with closing(sqlite3.connect(tmp_path / "evidence.sqlite3")) as database:
+            assert evidence_graph._has_dangling_reference(database) is False
+            assert database.execute(change).rowcount == 1, table
+            assert database.execute("PRAGMA foreign_key_check").fetchone() is not None
+            assert evidence_graph._has_dangling_reference(database) is True, table
+
+
+def test_newline_offsets_give_the_line_of_every_byte():
+    import evidence_graph
+
+    content = "\nprimeira\r\n\nação\nsem fim".encode()
+    offsets = evidence_graph._SourceLines({"one": content}).of("one")
+    for index in range(len(content) + 1):
+        assert evidence_graph._line_at(offsets, index) == content[:index].count(b"\n") + 1
+    assert list(evidence_graph._newline_offsets(b"")) == []
+
+
+def test_a_database_is_validated_once_between_its_build_and_its_first_reader(
+    tmp_path, monkeypatch
+):
+    import evidence_graph
+
+    passes = []
+    validate = evidence_graph._validate_connection
+    monkeypatch.setattr(
+        evidence_graph,
+        "_validate_connection",
+        lambda *args, **kwargs: passes.append(1) or validate(*args, **kwargs),
+    )
+    path = tmp_path / "evidence.sqlite3"
+    evidence_graph.create_generation_database(path, **_records())
+    digest = _sha(path.read_bytes())
+    schema = evidence_graph.GraphSchema.V2
+
+    assert len(passes) == 1
+    assert evidence_graph._artifact_format_known(digest, schema, None) is True
+    assert evidence_graph._artifact_format_known(_sha(b"other bytes"), schema, None) is False

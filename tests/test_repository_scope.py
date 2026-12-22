@@ -172,6 +172,36 @@ def test_git_toplevel_may_contain_requested_subdirectory(tmp_path, monkeypatch):
     assert repository_scope.resolve_repository_scope(nested) == expected
 
 
+def test_a_committed_checkout_is_identified_by_one_git_process(tmp_path, monkeypatch):
+    """Every search and hook asks; the answer equals the one-question-at-a-time one."""
+    import repository_scope
+
+    repository = tmp_path / "repository"
+    _repository(repository)
+    worktree = tmp_path / "worktree"
+    _git("worktree", "add", "--detach", str(worktree), cwd=repository)
+    nested = worktree / "nested"
+    nested.mkdir()
+    with monkeypatch.context() as patched:
+        patched.setattr(repository_scope, "_git_identity", lambda *_args: None)
+        expected = [
+            repository_scope.resolve_repository_scope(path) for path in (repository, nested)
+        ]
+    commands = []
+    real_popen = subprocess.Popen
+
+    def recording_popen(command, **kwargs):
+        commands.append(command)
+        return real_popen(command, **kwargs)
+
+    monkeypatch.setattr(repository_scope.subprocess, "Popen", recording_popen)
+
+    actual = [repository_scope.resolve_repository_scope(path) for path in (repository, nested)]
+
+    assert actual == expected
+    assert len(commands) == 2
+
+
 def test_unrelated_same_basename_roots_have_distinct_identities(tmp_path):
     from repository_scope import resolve_repository_scope
 
@@ -287,7 +317,7 @@ def test_git_marker_prevents_transient_probe_failure_from_becoming_non_git_scope
     def transient_failure(*_args, **_kwargs):
         raise subprocess.CalledProcessError(128, ["git", "rev-parse"])
 
-    monkeypatch.setattr(repository_scope, "_git_value", transient_failure)
+    monkeypatch.setattr(repository_scope, "_git_probe", transient_failure)
 
     with pytest.raises(repository_scope.RepositoryScopeUnavailable):
         repository_scope.resolve_repository_scope(checkout)

@@ -39,7 +39,7 @@ MAP = Path("knowledge/projects/project-map.md")
 
 
 @pytest.fixture
-def vault(tmp_path, monkeypatch) -> Path:
+def vault(tmp_path, monkeypatch):
     import memory_state
 
     root = tmp_path / "vault"
@@ -54,7 +54,15 @@ def vault(tmp_path, monkeypatch) -> Path:
     monkeypatch.setenv("LLM_WIKI_ROOT", str(root))
     monkeypatch.setenv("LLM_WIKI_STATE_ROOT", str(state_root))
     monkeypatch.setattr(integration_adapter, "spawn_detached", lambda args: None)
-    return root
+    _forget_called_delegates()
+    yield root
+    _forget_called_delegates()
+
+
+def _forget_called_delegates() -> None:
+    """The hook calls these in its own process, and each binds the vault on import."""
+    for name in integration_adapter.CALLED_DELEGATES:
+        sys.modules.pop(Path(name).stem, None)
 
 
 def _repository(tmp_path: Path, name: str = "backend") -> Path:

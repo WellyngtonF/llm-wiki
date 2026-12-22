@@ -199,7 +199,7 @@ def test_only_a_resident_mac_server_keeps_the_encoder_off_the_gpu(
     monkeypatch.setattr(search_memory, "_encoder_on_cpu", False)
     monkeypatch.setattr(search_memory.sys, "platform", platform)
     if resident:
-        search_memory.keep_encoder_on_cpu()
+        search_memory.keep_models_small()
 
     search_memory._get_embedder()
 

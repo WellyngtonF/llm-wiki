@@ -300,7 +300,7 @@ def _marker_entry_id(entry: bytes) -> str | None:
 
 
 def _line_span(content: bytes, start: int, end: int) -> tuple[int, int]:
-    return content[:start].count(b"\n") + 1, content[: end - 1].count(b"\n") + 2
+    return content.count(b"\n", 0, start) + 1, content.count(b"\n", 0, end - 1) + 2
 
 
 def _coordinator_record_document(record: object) -> dict[str, object]:
@@ -1298,21 +1298,29 @@ _PART_SLICE_MEMO: OrderedDict[tuple[str, str], tuple[int, int] | None] = Ordered
 _PART_SLICE_MEMO_ENTRIES = 4096
 
 
-def compile_part_slice(content: bytes, digest: str) -> bytes | None:
-    """The exact bytes one compile part held, in a day that has grown since."""
-    key = (sha256_bytes(content), digest)
+def compile_part_slice(
+    content: bytes, digest: str, *, content_hash: str | None = None
+) -> bytes | None:
+    """The exact bytes one compile part held, in a day that has grown since.
+
+    `content_hash` is for a caller that already hashed this day.
+    """
+    content_hash = content_hash or sha256_bytes(content)
+    key = (content_hash, digest)
     if key in _PART_SLICE_MEMO:
         _PART_SLICE_MEMO.move_to_end(key)
         bounds = _PART_SLICE_MEMO[key]
     else:
-        bounds = _part_slice_bounds(content, digest)
+        bounds = _part_slice_bounds(content, digest, content_hash)
         _PART_SLICE_MEMO[key] = bounds
         if len(_PART_SLICE_MEMO) > _PART_SLICE_MEMO_ENTRIES:
             _PART_SLICE_MEMO.popitem(last=False)
     return None if bounds is None else content[bounds[0] : bounds[1]]
 
 
-def _part_slice_bounds(content: bytes, digest: str) -> tuple[int, int] | None:
+def _part_slice_bounds(
+    content: bytes, digest: str, content_hash: str
+) -> tuple[int, int] | None:
     """Where the part `compile_part_slice` looks for lies in this day.
 
     A page is written from one part of a day, so its evidence names that part's
@@ -1328,7 +1336,7 @@ def _part_slice_bounds(content: bytes, digest: str) -> tuple[int, int] | None:
         key = bytes.fromhex(digest)[:_SLICE_KEY_BYTES]
     except ValueError:
         return None
-    packed = _slice_index(content, sha256_bytes(content)).get(key)
+    packed = _slice_index(content, content_hash).get(key)
     if packed is None:
         return None
     start, end = packed >> 32, packed & 0xFFFFFFFF
@@ -1337,10 +1345,45 @@ def _part_slice_bounds(content: bytes, digest: str) -> tuple[int, int] | None:
     return start, end
 
 
+# The entries of a source already found to be UTF-8, keyed by its own hash. Many
+# citations name one part of one day, and each used to decode and split it again.
+_SOURCE_ENTRIES: OrderedDict[str, list[tuple[str, int, int]]] = OrderedDict()
+_SOURCE_ENTRIES_KEPT = 256
+
+
+def _source_entries(content: bytes, content_hash: str) -> list[tuple[str, int, int]]:
+    entries = _SOURCE_ENTRIES.get(content_hash)
+    if entries is not None:
+        _SOURCE_ENTRIES.move_to_end(content_hash)
+        return entries
+    _require_utf8(content, "daily source is not UTF-8")
+    entries = daily_entries(content)
+    _SOURCE_ENTRIES[content_hash] = entries
+    while len(_SOURCE_ENTRIES) > _SOURCE_ENTRIES_KEPT:
+        _SOURCE_ENTRIES.popitem(last=False)
+    return entries
+
+
+# Days a snapshot resolver holds in memory; its callers resolve day by day.
+_SNAPSHOT_DAYS = 4
+
+
 class EvidenceResolver:
-    def __init__(self, vault: Path, *, state_root: Path | None = None):
+    """Resolves references against the vault as it is on disk.
+
+    `snapshot=True` is for a caller that resolves thousands of references in one
+    short pass: each day is read once, and an archive month is validated once, so
+    the pass answers for the vault as it was at that first read.
+    """
+
+    def __init__(
+        self, vault: Path, *, state_root: Path | None = None, snapshot: bool = False
+    ):
         self.vault = Path(vault).resolve(strict=True)
         self.state_root = state_root
+        self._snapshot = snapshot
+        self._days: OrderedDict[str, tuple[bytes, str] | None] = OrderedDict()
+        self._months: dict[Path, list[ValidatedBag]] = {}
         self.daily_root = self.vault / "knowledge" / "daily"
         self.archive_root = self.daily_root / "archive"
 
@@ -1349,15 +1392,30 @@ class EvidenceResolver:
         if not isinstance(ref, EvidenceRef):
             raise TypeError("reference must be EvidenceRef or canonical string")
         flat = self.daily_root / f"{ref.daily_id}.md"
-        content = _flat_source(flat)
-        if content is None:
+        day = self._day(ref.daily_id, flat)
+        if day is None:
             return self._resolve_archive(ref)
-        return self._resolve_flat(ref, content, flat)
+        return self._resolve_flat(ref, *day, flat)
 
-    def _resolve_flat(self, ref: EvidenceRef, content: bytes, flat: Path):
-        if sha256_bytes(content) == ref.source_sha256:
+    def _day(self, daily_id: str, flat: Path) -> tuple[bytes, str] | None:
+        """One flat day and its hash; a snapshot remembers the last few."""
+        if daily_id in self._days:
+            self._days.move_to_end(daily_id)
+            return self._days[daily_id]
+        content = _flat_source(flat)
+        day = None if content is None else (content, sha256_bytes(content))
+        if self._snapshot:
+            self._days[daily_id] = day
+            while len(self._days) > _SNAPSHOT_DAYS:
+                self._days.popitem(last=False)
+        return day
+
+    def _resolve_flat(
+        self, ref: EvidenceRef, content: bytes, content_hash: str, flat: Path
+    ):
+        if content_hash == ref.source_sha256:
             return self._slice(ref, content, flat, "flat")
-        part = compile_part_slice(content, ref.source_sha256)
+        part = compile_part_slice(content, ref.source_sha256, content_hash=content_hash)
         if part is None:
             raise EvidenceResolutionError("flat daily source hash mismatch")
         return self._slice(ref, part, flat, "flat-part")
@@ -1399,11 +1457,16 @@ class EvidenceResolver:
             raise EvidenceResolutionError(f"invalid archive boundary: {exc}") from exc
 
     def _validated_bags(self, month: Path) -> list[ValidatedBag]:
+        if month in self._months:
+            return self._months[month]
         coordinator = self._archive_coordinator()
-        return [
+        bags = [
             validate_bag(candidate, coordinator=coordinator, vault=self.vault)
             for candidate in self._bag_candidates(month)
         ]
+        if self._snapshot:
+            self._months[month] = bags
+        return bags
 
     def _bag_candidates(self, month: Path) -> list[Path]:
         _regular_directory(self.archive_root, label="archive root")
@@ -1432,18 +1495,19 @@ class EvidenceResolver:
     def _slice(
         ref: EvidenceRef, content: bytes, source_path: Path, location: str
     ) -> ResolvedEvidence:
-        _require_utf8(content, "daily source is not UTF-8")
+        """Cut the reference out of `content`, which hashes to `ref.source_sha256`."""
+        entries = _source_entries(content, ref.source_sha256)
         if ref.byte_end > len(content):
             raise EvidenceResolutionError("evidence byte span exceeds the source")
         selected = content[ref.byte_start : ref.byte_end]
         _require_utf8(selected, "evidence span is not on UTF-8 boundaries")
-        block_start, block_end = _sole_block_span(content, ref)
+        block_start, block_end = _sole_block_span(content, entries, ref)
         line_start, line_end = _line_span(content, ref.byte_start, ref.byte_end)
         return ResolvedEvidence(
             reference=ref,
             bytes=selected,
             sha256=sha256_bytes(selected),
-            source_sha256=sha256_bytes(content),
+            source_sha256=ref.source_sha256,
             block_sha256=sha256_bytes(content[block_start:block_end]),
             byte_start=ref.byte_start,
             byte_end=ref.byte_end,
@@ -1471,7 +1535,9 @@ def _require_utf8(content: bytes, message: str) -> None:
         raise EvidenceResolutionError(message) from exc
 
 
-def _sole_block_span(content: bytes, ref: EvidenceRef) -> tuple[int, int]:
+def _sole_block_span(
+    content: bytes, entries: list[tuple[str, int, int]], ref: EvidenceRef
+) -> tuple[int, int]:
     """The one entry this reference names, and proof the span sits inside it.
 
     Entries sharing one id are told apart the way the compile's binder tells them
@@ -1479,7 +1545,7 @@ def _sole_block_span(content: bytes, ref: EvidenceRef) -> tuple[int, int]:
     knowledge/notes/daily-entry-quote-anchor-decision.md and
     docs/research/2026-09-26-a-page-can-supersede-its-own-claim.md.
     """
-    matching = [item for item in daily_entries(content) if item[0] == ref.block_id]
+    matching = [item for item in entries if item[0] == ref.block_id]
     if len(matching) > 1:
         quote = content[ref.byte_start : ref.byte_end]
         matching = [item for item in matching if content.count(quote, item[1], item[2]) == 1]

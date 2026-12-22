@@ -58,8 +58,8 @@ def metal(monkeypatch: pytest.MonkeyPatch):
 def _idle_after(monkeypatch: pytest.MonkeyPatch, seconds: float) -> None:
     monkeypatch.setattr(
         reranker,
-        "_metal_residency",
-        IdleRelease(reranker._release_metal_bundle, seconds, "test-idle-release"),
+        "_gpu_residency",
+        IdleRelease(reranker._release_gpu_bundle, seconds, "test-idle-release"),
     )
 
 
@@ -114,7 +114,7 @@ def test_full_precision_by_name_stays_on_the_cpu(metal, monkeypatch) -> None:
 def test_a_cpu_bundle_is_never_released(monkeypatch) -> None:
     watched: list[bool] = []
     monkeypatch.setattr(
-        reranker, "_metal_residency", SimpleNamespace(watch=lambda: watched.append(True))
+        reranker, "_gpu_residency", SimpleNamespace(watch=lambda: watched.append(True))
     )
     reranker._release_when_idle({"precision": reranker.INT8_DYNAMIC})
     reranker._release_when_idle(None)

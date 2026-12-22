@@ -22,6 +22,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import functools
 import hashlib
 import json
 import math
@@ -40,6 +41,7 @@ from pathlib import Path
 from typing import NamedTuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import mlx_models  # noqa: E402
 from bounded_io import MAX_KNOWLEDGE_PAGE_BYTES, read_stable_bytes  # noqa: E402
 from corpus_snapshot import (  # noqa: E402
     MAX_CORPUS_FILE_BYTES,
@@ -238,16 +240,38 @@ def _have_sentence_transformers() -> bool:
 _encoder_on_cpu = False
 
 
-def keep_encoder_on_cpu() -> None:
-    """Called by a resident server before its encoder loads."""
+def keep_models_small() -> None:
+    """Called by a resident server before its models load.
+
+    On an Apple-silicon Mac with MLX installed, both models load through it and
+    PyTorch is never imported (ADR 0018).
+    """
     global _encoder_on_cpu
     _encoder_on_cpu = True
+    mlx_models.choose()
 
 
 def _encoder_device() -> dict[str, str]:
     if _encoder_on_cpu and sys.platform == "darwin":
         return {"device": "cpu"}
     return {}
+
+
+def _loaded_embedder():
+    small = mlx_models.loaded(
+        mlx_models.QuestionEncoder, EMBEDDING_MODEL, EMBEDDING_MODEL_REVISION
+    )
+    if small is not None:
+        return small
+    from sentence_transformers import SentenceTransformer
+
+    return SentenceTransformer(
+        EMBEDDING_MODEL,
+        revision=EMBEDDING_MODEL_REVISION,
+        local_files_only=True,
+        trust_remote_code=False,
+        **_encoder_device(),
+    )
 
 
 def _get_embedder():
@@ -273,14 +297,7 @@ def _get_embedder():
     if _embedder_cache is not None:
         return _embedder_cache
     try:
-        from sentence_transformers import SentenceTransformer
-        _embedder_cache = SentenceTransformer(
-            EMBEDDING_MODEL,
-            revision=EMBEDDING_MODEL_REVISION,
-            local_files_only=True,
-            trust_remote_code=False,
-            **_encoder_device(),
-        )
+        _embedder_cache = _loaded_embedder()
     except Exception as exc:  # noqa: BLE001 - no dense signal is not an error
         _note_embedder_unavailable(
             _embedder_failure_kind(exc), f"{type(exc).__name__}: {exc}"
@@ -679,6 +696,7 @@ def _reused_matrix(
     dimensions: int,
     cache: Mapping[str, object],
     check_stop=None,
+    reuse_from: Path | None = None,
 ) -> tuple[object, int]:
     """One row per chunk, taken from the cache where the chunk digest matches.
 
@@ -696,6 +714,7 @@ def _reused_matrix(
     """
     import numpy as np
 
+    cache = {**_rows_of_moved_text(snapshot, cache, reuse_from), **cache}
     fresh_positions = [
         index for index, chunk in enumerate(snapshot.chunks) if chunk.id not in cache
     ]
@@ -707,6 +726,38 @@ def _reused_matrix(
         matrix[index] = fresh[row]
     _fill_cached_rows(matrix, snapshot, cache)
     return matrix, len(snapshot.chunks) - len(fresh_positions)
+
+
+def _rows_of_moved_text(
+    snapshot: CorpusSnapshot, cache: Mapping[str, object], reuse_from: Path | None
+) -> dict[str, object]:
+    """Rows for the chunks whose text the parent holds at another place.
+
+    A chunk ID carries its byte range, so one line added at the top of a page
+    renames every chunk below it. The model never sees the range: equal span
+    digests mean equal text, and equal text means the same row.
+    """
+    moved = [chunk for chunk in snapshot.chunks if chunk.id not in cache]
+    if not moved or not cache or reuse_from is None:
+        return {}
+    rows = {
+        span: cache[chunk_id]
+        for chunk_id, span in _parent_span_digests(reuse_from)
+        if chunk_id in cache
+    }
+    return {chunk.id: rows[chunk.span_sha256] for chunk in moved if chunk.span_sha256 in rows}
+
+
+def _parent_span_digests(reuse_from: Path) -> list[tuple[str, str]]:
+    """(chunk ID, span digest) from the parent's sealed index; empty when unusable."""
+    if _sealed_parent_bytes(reuse_from, GENERATION_FTS_ARTIFACT) is None:
+        return []
+    uri = f"{(reuse_from / GENERATION_FTS_ARTIFACT).resolve().as_uri()}?mode=ro&immutable=1"
+    try:
+        with closing(sqlite3.connect(uri, uri=True)) as database:
+            return database.execute("SELECT chunk_id, span_sha256 FROM chunks").fetchall()
+    except sqlite3.Error:
+        return []
 
 
 def _fill_cached_rows(matrix, snapshot: CorpusSnapshot, cache: Mapping[str, object]) -> None:
@@ -951,7 +1002,9 @@ def _built_generation_vectors(
     destinations = [directory / name for name in GENERATION_VECTOR_ARTIFACTS]
     _require_absent_artifacts(destinations)
     cache = _reusable_vector_rows(reuse_from, model_id, model_revision, dimensions)
-    matrix, reused = _reused_matrix(snapshot, embedder, dimensions, cache, check_stop)
+    matrix, reused = _reused_matrix(
+        snapshot, embedder, dimensions, cache, check_stop, reuse_from
+    )
     _publish_vector_artifacts(
         directory,
         destinations,
@@ -3084,6 +3137,7 @@ def _fts_query(query: str) -> str:
     return " OR ".join(quoted)
 
 
+@functools.lru_cache(maxsize=16384)
 def _normalized_filename_stem(value: str) -> str:
     name = Path(value.strip()).name.casefold()
     if name.endswith(".md"):
@@ -3567,6 +3621,7 @@ def _vector_scored_rows(
     project: str | None,
     deadline,
     cancelled,
+    admitted: int | None = None,
 ) -> list[dict[str, object]]:
     """Cosine rows, ordered by the same trust-weighted score the lexical leg uses.
 
@@ -3588,28 +3643,59 @@ def _vector_scored_rows(
     """
     filters, values = _generation_filters(scope=scope, since=since, as_of=as_of)
     with _generation_sqlite_guard(connection, deadline, cancelled):
-        rows = connection.execute(
-            f"SELECT {_GENERATION_CHUNK_COLUMNS}, 0.0 AS rank FROM chunks "
-            f"WHERE 1=1{filters} ORDER BY chunk_order",
+        scored = connection.execute(
+            "SELECT rowid AS position, chunk_id, chunk_order, project, authority, type "
+            f"FROM chunks WHERE 1=1{filters}",
             values,
         ).fetchall()
-    results = []
-    for row in rows:
+    ranked = []
+    for row in scored:
         _check_generation_stop(deadline, cancelled)
-        result = _generation_result(row, generation_id)
-        score = float(similarities[row["chunk_order"]])
-        # The vector path boosts a project match by 1.5, not by the lexical 2.0.
-        if project and str(result["project"]).casefold() == project.casefold():
-            score *= 1.5
-        result["_similarity"] = score
+        score = _dense_similarity(row, similarities, project)
         # Absent provenance weighs 1.0 by `trust_weight`'s own contract, so a row
         # that carries none is admitted on its cosine alone rather than refused.
-        score *= trust_weight(result.get("authority"), result.get("type"))
-        result["score"] = round(score, 4)
-        result["requested_mode"] = "hybrid"
-        result["effective_mode"] = "hybrid"
-        results.append(result)
-    results.sort(key=lambda item: (-float(item["score"]), str(item["chunk_id"])))
+        weighted = round(score * trust_weight(row["authority"], row["type"]), 4)
+        ranked.append((-weighted, str(row["chunk_id"]), row["position"], score))
+    ranked.sort()
+    return _dense_results(
+        connection, ranked[:admitted], generation_id, deadline=deadline, cancelled=cancelled
+    )
+
+
+def _dense_similarity(row: sqlite3.Row, similarities: object, project: str | None) -> float:
+    score = float(similarities[row["chunk_order"]])
+    # The vector path boosts a project match by 1.5, not by the lexical 2.0.
+    if project and str(row["project"] or "").casefold() == project.casefold():
+        score *= 1.5
+    return score
+
+
+def _dense_results(
+    connection: sqlite3.Connection,
+    ranked: Sequence[tuple[float, str, int, float]],
+    generation_id: str,
+    *,
+    deadline,
+    cancelled,
+) -> list[dict[str, object]]:
+    """The whole row, text included, only for the chunks that were admitted.
+
+    Building it for every chunk of the corpus was a third of a search.
+    """
+    results = []
+    with _generation_sqlite_guard(connection, deadline, cancelled):
+        for weighted, _chunk_id, position, score in ranked:
+            _check_generation_stop(deadline, cancelled)
+            row = connection.execute(
+                f"SELECT {_GENERATION_CHUNK_COLUMNS}, 0.0 AS rank FROM chunks WHERE rowid = ?",
+                (position,),
+            ).fetchone()
+            result = _generation_result(row, generation_id)
+            result["_similarity"] = score
+            result["score"] = -weighted
+            result["requested_mode"] = "hybrid"
+            result["effective_mode"] = "hybrid"
+            results.append(result)
     return results
 
 
@@ -3694,9 +3780,10 @@ def _generation_vector_rows(
         project=project,
         deadline=deadline,
         cancelled=cancelled,
+        admitted=limit * 3,
     )
     _check_generation_stop(deadline, cancelled)
-    return _ranked_by_similarity(results[: limit * 3])
+    return _ranked_by_similarity(results)
 
 
 def _ranked_by_similarity(admitted: list[dict[str, object]]) -> list[dict[str, object]]:

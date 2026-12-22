@@ -6,7 +6,35 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- **The `apple` extra: the shared server on an Apple-silicon Mac without PyTorch**
+  (ADR 0018). It runs the same two models through MLX. Side by side on one vault, the
+  server holds 0.6 GB while searches arrive instead of 1.5 GB, and 0.2 GB when idle
+  instead of 0.8 GB. It is ready after 3.7 s instead of 9.9 s, and 90 questions found
+  the right note exactly as often. Install it with
+  `uv sync --locked --no-default-groups --inexact --extra apple`; without it nothing
+  changes.
+
 ### Changed
+
+- **The code index, the lint, the hooks and search do the same work for less.** Every
+  output was compared with the previous one and is the same.
+  - The code index of this repository takes 37 s instead of 229 s. A finished
+    database was validated twice, and every key lookup in the `source` table read whole
+    files, because the table keeps each file's bytes beside its key.
+  - The structural lint takes 5 s of CPU instead of 11 s: each cited day is read and
+    split once per run.
+  - The nightly's second copy of the knowledge rewrites only what changed: 0.1 s instead
+    of 1.8 s. The transaction prune works in batches.
+  - A page whose text only moved keeps its vectors, so editing its frontmatter no longer
+    loads the embedding model: 5 s instead of 15 s.
+  - Search without the reranker takes 58 ms instead of 118 ms. It reads full rows only
+    for the candidates it keeps.
+  - A tool-use hook takes 0.07 s instead of 0.12 s, and a prompt hook 0.15 s instead of
+    0.27 s: their capture steps run in the hook's own process, and a repository is
+    identified by one `git` call instead of three. The health check no longer imports
+    `huggingface_hub`.
 
 - **The reranker runs on Apple-silicon Macs** (ADR 0017). Its int8 precision has no
   engine on macOS, so it never loaded there. It now runs in half precision on the GPU

@@ -2,7 +2,8 @@
 
 Re-ranks fused candidates using a cross-encoder that scores each
 (query, document) pair jointly: int8 on the CPU, or half precision on Apple's
-GPU, where int8 does not run (`reranker_metal`, ADR 0017).
+GPU, where int8 does not run (`reranker_metal`, ADR 0017). The shared server on a
+Mac holds it at 8 bits through MLX instead (`mlx_models`, ADR 0018).
 
 Install: uv sync --locked --no-default-groups --inexact --extra reranker
 The default is the approved `BAAI/bge-reranker-v2-m3` at its pinned revision;
@@ -20,6 +21,7 @@ import time
 from collections.abc import Iterator, Mapping, Sequence
 from typing import Any, NamedTuple
 
+import mlx_models
 import reranker_metal
 from idle_release import IdleRelease
 from provenance import authority_weight, type_weight
@@ -33,7 +35,7 @@ _reranker_unavailable_reason: str | None = None
 _load_lock = threading.Lock()
 # How long the model on Apple's GPU stays loaded with no question. Loading it
 # again takes 0.2 s with its file in the system's cache and about 2 s without.
-METAL_IDLE_SECONDS = 600.0
+GPU_IDLE_SECONDS = 600.0
 
 IMMUTABLE_REVISION = re.compile(r"^[0-9a-f]{40}$")
 # The product default (owner's decision 2026-09-10): the matrix-approved
@@ -104,21 +106,41 @@ def _have_reranker_deps() -> bool:
 
 def _loaded_bundle(model_name: str, revision: str) -> dict[str, Any]:
     """The pinned cross-encoder, at the precision this machine runs."""
+    if _runs_on_mlx(model_name, revision):
+        model = mlx_models.loaded(mlx_models.CrossEncoder, model_name, revision)
+        if model is not None:
+            return _gpu_bundle(model, mlx_models, model_name, revision)
     if requested_precision() != FP32 and reranker_metal.supported(model_name, revision):
         return _metal_bundle(model_name, revision)
     return _cpu_bundle(model_name, revision)
+
+
+def _is_default(model_name: str, revision: str) -> bool:
+    return (model_name, revision) == (DEFAULT_RERANKER_MODEL, DEFAULT_RERANKER_REVISION)
+
+
+def _runs_on_mlx(model_name: str, revision: str) -> bool:
+    if requested_precision() == FP32 or not _is_default(model_name, revision):
+        return False
+    return mlx_models.serves(model_name, revision)
 
 
 def _metal_bundle(model_name: str, revision: str) -> dict[str, Any]:
     model = reranker_metal.MetalCrossEncoder(
         model_name, revision, lambda: _encoder_tokenizer(model_name, revision)
     )
+    return _gpu_bundle(model, reranker_metal, model_name, revision)
+
+
+def _gpu_bundle(model: Any, engine: Any, model_name: str, revision: str) -> dict[str, Any]:
+    """`release` marks a model that leaves memory when idle, and says how."""
     return {
         "logits": model.logits,
-        "depth": reranker_metal.DEPTH,
+        "release": engine.give_memory_back,
+        "depth": engine.DEPTH,
         "model_id": model_name,
         "model_revision": revision,
-        "precision": reranker_metal.PRECISION,
+        "precision": engine.PRECISION,
     }
 
 
@@ -128,7 +150,7 @@ def _encoder_tokenizer(model_name: str, revision: str) -> Any | None:
     That is known for the two product defaults only: the same vocabulary, and
     the same tokens for 1,014 passages in several scripts (2026-12-22).
     """
-    if (model_name, revision) != (DEFAULT_RERANKER_MODEL, DEFAULT_RERANKER_REVISION):
+    if not _is_default(model_name, revision):
         return None
     from search_memory import loaded_default_tokenizer
 
@@ -248,21 +270,28 @@ def _load_reranker_bundle() -> dict[str, Any] | None:
         return _reranker_bundle
 
 
-def _release_metal_bundle() -> None:
+def _release_gpu_bundle() -> None:
     global _reranker_bundle
+    if _reranker_bundle is None:
+        return
+    give_memory_back = _reranker_bundle["release"]
     _reranker_bundle = None
-    reranker_metal.give_memory_back()
+    give_memory_back()
 
 
-_metal_residency = IdleRelease(
-    _release_metal_bundle, METAL_IDLE_SECONDS, "reranker-idle-release"
-)
+_gpu_residency = IdleRelease(_release_gpu_bundle, GPU_IDLE_SECONDS, "reranker-idle-release")
+
+
+def release_until_asked() -> None:
+    """Give the GPU's model back now, unless a question is using it."""
+    if _reranker_bundle is not None and "release" in _reranker_bundle:
+        _gpu_residency.release_now()
 
 
 @contextlib.contextmanager
 def _resident_bundle() -> Iterator[dict[str, Any] | None]:
     """The bundle, held loaded while it scores."""
-    with _metal_residency.in_use():
+    with _gpu_residency.in_use():
         bundle = _get_reranker_bundle()
         _release_when_idle(bundle)
         yield bundle
@@ -270,16 +299,19 @@ def _resident_bundle() -> Iterator[dict[str, Any] | None]:
 
 def _release_when_idle(bundle: Mapping[str, Any] | None) -> None:
     """Only the GPU's memory is released; a CPU bundle stays, as before."""
-    if bundle is not None and bundle.get("precision") == reranker_metal.PRECISION:
-        _metal_residency.watch()
+    if bundle is not None and "release" in bundle:
+        _gpu_residency.watch()
 
 
 def _loadable_identity() -> tuple[str, str] | None:
     """The configured identity when the libraries that load it are present."""
     identity = configured_reranker_identity()
-    if identity is None or not _have_reranker_deps():
+    if identity is None:
         return None
-    return identity
+    # Asked first: the other question imports PyTorch.
+    if _runs_on_mlx(*identity) or _have_reranker_deps():
+        return identity
+    return None
 
 
 def reranker_unavailable_reason() -> str | None:

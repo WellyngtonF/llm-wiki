@@ -427,3 +427,22 @@ def test_a_slice_that_ends_at_a_capture_block_still_resolves(vault: Path) -> Non
 
     assert (result.bytes, result.source_sha256) == (quote, _sha(compiled))
     assert result.location == "flat-part"
+
+
+def test_only_a_snapshot_resolver_remembers_a_day(vault: Path) -> None:
+    import evidence_resolver as resolver_module
+
+    source = b"## [one] event\nwhat was said\n"
+    flat = vault / "knowledge" / "daily" / "2026-07-01.md"
+    flat.parent.mkdir(parents=True, exist_ok=True)
+    flat.write_bytes(source)
+    reference = _reference("2026-07-01", source, "one", 15, 28)
+    live = resolver_module.EvidenceResolver(vault)
+    snapshot = resolver_module.EvidenceResolver(vault, snapshot=True)
+    assert live.resolve(reference) == snapshot.resolve(reference)
+
+    flat.write_bytes(b"## [one] event\nsomething else\n")
+
+    assert snapshot.resolve(reference).bytes == b"what was said"
+    with pytest.raises(resolver_module.EvidenceResolutionError, match="hash mismatch"):
+        live.resolve(reference)

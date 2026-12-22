@@ -51,6 +51,12 @@ class IdleRelease:
             self._stop_watching()
             raise
 
+    def release_now(self) -> None:
+        """Release before the quiet period is over, unless somebody is using it."""
+        with self._lock:
+            if not self._users:
+                self._release()
+
     def _stop_watching(self) -> None:
         with self._lock:
             self._watching = False

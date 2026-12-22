@@ -49,7 +49,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from bounded_io import IO_CHUNK_BYTES
-from evidence_graph import MAX_NODE_FILTER
+from evidence_graph import MAX_NODE_FILTER, SOURCE_NAMES
 
 TRACE_SCHEMA = "execution-trace/v1"
 STORE_SCHEMA_VERSION = "execution-traces/v1"
@@ -269,8 +269,9 @@ def _graph_database(graph):
 
 def _definition_rows(graph) -> list:
     return _graph_database(graph).execute(
+        f"WITH {SOURCE_NAMES} "
         "SELECT s.relative_path, o.line_start, n.metadata_json, n.node_id "
-        "FROM occurrence o JOIN source s USING(source_id) JOIN node n USING(node_id) "
+        "FROM occurrence o JOIN source_name s USING(source_id) JOIN node n USING(node_id) "
         "WHERE o.role = 'definition' AND n.kind IN ('function', 'method')"
     ).fetchall()
 

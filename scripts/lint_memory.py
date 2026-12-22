@@ -203,13 +203,20 @@ def resolve_link(target: str) -> Path | None:
     return _resolve_bare_link(stripped)
 
 
-def check_evidence_references(pages: list[Path]) -> list[str]:
+def _snapshot_resolver() -> EvidenceResolver:
+    """One resolver for one lint: each cited day is read and split once."""
+    return EvidenceResolver(ROOT, state_root=STATE_ROOT, snapshot=True)
+
+
+def check_evidence_references(
+    pages: list[Path], resolver: EvidenceResolver | None = None
+) -> list[str]:
     """Resolve every canonical logical evidence reference and fail closed.
 
     References are resolved grouped by the day they cite, so the resolver
     indexes each day's slices once, and the findings keep page order.
     """
-    resolver = EvidenceResolver(ROOT, state_root=STATE_ROOT)
+    resolver = resolver or _snapshot_resolver()
     findings: list[str | None] = []
     pending: list[tuple[str, int, str, object]] = []
     for page in pages:
@@ -626,11 +633,9 @@ def _require_evidence_matches(resolver: EvidenceResolver, record: dict) -> None:
         raise ValueError("claim evidence does not match resolved bytes")
 
 
-def _validate_one_claim_page(resolver: EvidenceResolver, page: Path) -> None:
+def _page_claim_records(page: Path) -> list[dict]:
     raw = read_stable_bytes(page, MAX_CLAIM_PAGE_BYTES, label="lint claim page")
-    text = raw.decode("utf-8", errors="strict")
-    for record in _claim_records(page, raw, text):
-        _require_evidence_matches(resolver, record)
+    return _claim_records(page, raw, raw.decode("utf-8", errors="strict"))
 
 
 def _page_label(page: Path) -> str:
@@ -640,16 +645,47 @@ def _page_label(page: Path) -> str:
         return Path(page).as_posix()
 
 
-def check_claim_schemas(pages: list[Path]) -> list[str]:
-    """Validate canonical claim ledgers and quarantined inbox candidates."""
-    resolver = EvidenceResolver(ROOT, state_root=STATE_ROOT)
-    findings: list[str] = []
-    for page in pages:
+_CLAIM_ERRORS = (OSError, UnicodeDecodeError, ValueError, TypeError, KeyError)
+
+
+def _cited_day(record: dict) -> str:
+    """What to group by; a record without a readable reference fails on its own."""
+    evidence = record.get("evidence")
+    return str(evidence.get("reference")) if isinstance(evidence, dict) else ""
+
+
+def check_claim_schemas(
+    pages: list[Path], resolver: EvidenceResolver | None = None
+) -> list[str]:
+    """Validate canonical claim ledgers and quarantined inbox candidates.
+
+    Every page is parsed first and the claims are then resolved grouped by the
+    day they cite. A page still reports one finding: its first failing claim.
+    """
+    resolver = resolver or _snapshot_resolver()
+    failures: dict[int, tuple[int, Exception]] = {}
+    pending: list[tuple[str, int, int, dict]] = []
+    for slot, page in enumerate(pages):
         try:
-            _validate_one_claim_page(resolver, page)
-        except (OSError, UnicodeDecodeError, ValueError, TypeError, KeyError) as exc:
-            findings.append(f"{_page_label(page)}: {exc}")
-    return findings
+            records = _page_claim_records(page)
+        except _CLAIM_ERRORS as exc:
+            failures[slot] = (0, exc)
+            continue
+        pending += [
+            (_cited_day(record), slot, order, record)
+            for order, record in enumerate(records)
+        ]
+    for _day, slot, order, record in sorted(pending, key=lambda item: item[:3]):
+        if slot in failures and failures[slot][0] < order:
+            continue
+        try:
+            _require_evidence_matches(resolver, record)
+        except _CLAIM_ERRORS as exc:
+            failures[slot] = (order, exc)
+    return [
+        f"{_page_label(pages[slot])}: {exc}"
+        for slot, (_order, exc) in sorted(failures.items(), key=lambda item: item[0])
+    ]
 
 
 
@@ -1050,13 +1086,15 @@ def _notes_scope(scope: str) -> list[tuple[str, list[Path], Path]]:
     return [(label, pages, VAULT_INDEX)]
 
 
-def _state_findings(findings: dict[str, list[str]]) -> None:
+def _state_findings(
+    findings: dict[str, list[str]], resolver: EvidenceResolver
+) -> None:
     state = load_state()
     findings["orphan_daily_logs"] = check_orphan_daily_logs(state)
     findings["stale_compiled"] = check_stale_compiled(state)
     project_pages = _project_claim_pages(ROOT / "knowledge" / "projects")
     findings["invalid_claim_schema"] += _labelled(
-        "projects", check_claim_schemas(project_pages)
+        "projects", check_claim_schemas(project_pages, resolver)
     )
 
 
@@ -1065,6 +1103,7 @@ def _page_checks(
     pages: list[Path],
     index: Path,
     sparse_words: int,
+    resolver: EvidenceResolver,
 ) -> dict[str, list[str]]:
     """Every per-page check for one scope, already labelled."""
     tree = _unique_by_resolved_path(list(_iter_tree_md(NOTES)))
@@ -1080,13 +1119,15 @@ def _page_checks(
         "invalid_supersede_chain": check_invalid_supersede_chain(pages),
         "orphan_gaps": check_orphan_gaps(pages),
         "temporal_validity": check_temporal_validity(pages),
-        "invalid_evidence": check_evidence_references(pages),
-        "invalid_claim_schema": check_claim_schemas(pages),
+        "invalid_evidence": check_evidence_references(pages, resolver),
+        "invalid_claim_schema": check_claim_schemas(pages, resolver),
     }
     return {name: _labelled(label, items) for name, items in results.items()}
 
 
-def _frontmatter_only_findings(findings: dict[str, list[str]]) -> None:
+def _frontmatter_only_findings(
+    findings: dict[str, list[str]], resolver: EvidenceResolver
+) -> None:
     """Skills and rules carry OKF frontmatter but no wikilinks."""
     for label, root in (("skills", ROOT / "skills"), ("rules", ROOT / "rules")):
         pages = _iter_tree_md(root)
@@ -1097,7 +1138,8 @@ def _frontmatter_only_findings(findings: dict[str, list[str]]) -> None:
             label, check_missing_required_type(pages)
         )
     findings["invalid_claim_schema"] += _labelled(
-        "inbox", check_claim_schemas(_iter_tree_md(ROOT / "knowledge" / "inbox"))
+        "inbox",
+        check_claim_schemas(_iter_tree_md(ROOT / "knowledge" / "inbox"), resolver),
     )
 
 
@@ -1110,21 +1152,25 @@ def _scan_scopes(
     findings: dict[str, list[str]],
     scopes: list[tuple[str, list[Path], Path]],
     sparse_words: int,
+    resolver: EvidenceResolver,
 ) -> list[Path]:
     scanned: list[Path] = []
     for label, pages, index in scopes:
-        _merge(findings, _page_checks(label, pages, index, sparse_words))
+        _merge(findings, _page_checks(label, pages, index, sparse_words, resolver))
         scanned += pages
     return scanned
 
 
 def _scope_findings(args: argparse.Namespace, findings: dict[str, list[str]]) -> list[Path]:
     """Run every scope-dependent check and return the pages that were scanned."""
+    resolver = _snapshot_resolver()
     if args.scope in ("memory", "all"):
-        _state_findings(findings)
-    scanned = _scan_scopes(findings, _notes_scope(args.scope), args.sparse_words)
+        _state_findings(findings, resolver)
+    scanned = _scan_scopes(
+        findings, _notes_scope(args.scope), args.sparse_words, resolver
+    )
     if args.scope == "all":
-        _frontmatter_only_findings(findings)
+        _frontmatter_only_findings(findings, resolver)
     return scanned
 
 

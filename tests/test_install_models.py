@@ -128,10 +128,9 @@ def test_the_pins_name_the_two_models_the_read_path_loads():
 def test_doctor_names_the_missing_weights_and_the_command(monkeypatch):
     import doctor
 
-    hub = object()
-    monkeypatch.setattr(install_models, "hub_library", lambda: hub)
+    monkeypatch.setattr(install_models, "models_expected", lambda: True)
     monkeypatch.setattr(
-        install_models, "missing_models", lambda _hub: [install_models.pinned_models()[1]]
+        install_models, "missing_models", lambda: [install_models.pinned_models()[1]]
     )
 
     finding = doctor._models_check()
@@ -145,9 +144,53 @@ def test_doctor_names_the_missing_weights_and_the_command(monkeypatch):
 def test_doctor_expects_no_weights_without_the_semantic_extra(monkeypatch):
     import doctor
 
-    monkeypatch.setattr(install_models, "hub_library", lambda: None)
+    monkeypatch.setattr(install_models, "models_expected", lambda: False)
 
     assert doctor._models_check()["status"] == "ok"
+
+
+def test_a_weights_file_in_the_cache_is_not_missing(tmp_path, monkeypatch):
+    import model_cache
+
+    encoder, cross_encoder = install_models.pinned_models()
+    monkeypatch.setenv("HF_HUB_CACHE", str(tmp_path))
+    folder = tmp_path / f"models--{encoder.repo_id.replace('/', '--')}" / "snapshots"
+    (folder / encoder.revision).mkdir(parents=True)
+    (folder / encoder.revision / install_models.WEIGHTS_FILE).write_bytes(b"weights")
+
+    assert install_models.missing_models() == [cross_encoder]
+    assert model_cache.cached_file(encoder.repo_id, "f" * 40, install_models.WEIGHTS_FILE) is None
+
+
+@pytest.mark.parametrize(
+    "named",
+    [
+        {},
+        {"HF_HUB_CACHE": "/one", "HUGGINGFACE_HUB_CACHE": "/two", "HF_HOME": "/three"},
+        {"HUGGINGFACE_HUB_CACHE": "/two", "HF_HOME": "/three"},
+        {"HF_HOME": "/three", "XDG_CACHE_HOME": "/four"},
+        {"XDG_CACHE_HOME": "/four"},
+        {"HF_HOME": "~/elsewhere"},
+    ],
+)
+def test_the_cache_is_where_the_library_looks_for_it(named, tmp_path):
+    pytest.importorskip("huggingface_hub")
+    import os
+    import subprocess
+
+    settings = ("HF_HUB_CACHE", "HUGGINGFACE_HUB_CACHE", "HF_HOME", "XDG_CACHE_HOME")
+    environment = {key: value for key, value in os.environ.items() if key not in settings}
+    program = (
+        "import model_cache; from huggingface_hub import constants; "
+        "assert str(model_cache.hub_cache()) == str(constants.HF_HUB_CACHE), "
+        "(model_cache.hub_cache(), constants.HF_HUB_CACHE)"
+    )
+    subprocess.run(
+        [sys.executable, "-c", program],
+        check=True,
+        env={**environment, **named, "PYTHONPATH": str(SCRIPTS)},
+        cwd=tmp_path,
+    )
 
 
 def test_the_nightly_fetches_missing_weights_after_its_index_work():

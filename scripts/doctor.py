@@ -4812,17 +4812,16 @@ def _models_check() -> dict:
     Presence at the pinned revision is what is checked here; the digest is
     verified by `install_models.py` when it fetches.
     """
-    from install_models import hub_library, missing_models, pinned_models
+    from install_models import missing_models, models_expected, pinned_models
 
-    hub = hub_library()
-    if hub is None:
+    if not models_expected():
         return _result(
             "models",
             "ok",
             "Semantic search is not installed; no model weights are expected.",
             {"installed": False, "missing": []},
         )
-    missing = [f"{model.repo_id}@{model.revision[:12]}" for model in missing_models(hub)]
+    missing = [f"{model.repo_id}@{model.revision[:12]}" for model in missing_models()]
     details = {
         "installed": True,
         "missing": missing,

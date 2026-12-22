@@ -1070,6 +1070,16 @@ at most 0.04 (`docs/research/2026-09-10-cross-lingual-memory-world-practice.md`)
 - On an Apple-silicon Mac it runs on the GPU instead, reads the twenty best
   candidates in about 0.6 s, and leaves memory after 10 minutes without a search.
   The next search loads it again (`docs/adr/0017-the-reranker-runs-on-apples-gpu-and-leaves-when-idle.md`).
+- The shared MCP server on such a Mac can run both models without PyTorch. It then
+  holds about 0.6 GB while searches arrive and 0.2 GB when idle, instead of 1.5 GB
+  and 0.8 GB. Install the extra once and restart the server:
+
+  ```bash
+  uv sync --locked --no-default-groups --inexact --extra apple
+  launchctl kickstart -k "gui/$(id -u)/io.github.ekgardt.llm-wiki.mcp-http"
+  ```
+
+  Without it nothing changes (`docs/adr/0018-the-shared-server-on-a-mac-runs-its-models-without-pytorch.md`).
 - The CLI reranks only when asked with `--rerank`: a one-shot process cannot
   amortise the load.
 - Weights are read from the local Hugging Face cache only, like the embedding

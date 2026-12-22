@@ -75,11 +75,54 @@ def _initialised(root: Path) -> None:
     _git(root, "config", "user.email", "snapshot@localhost")
 
 
+def _removed(path: Path) -> None:
+    if path.is_dir() and not path.is_symlink():
+        shutil.rmtree(path)
+    else:
+        path.unlink()
+
+
+def _entries(directory: Path) -> dict[str, os.DirEntry]:
+    with os.scandir(directory) as scan:
+        return {entry.name: entry for entry in scan}
+
+
+def _is_directory(entry: os.DirEntry) -> bool:
+    return entry.is_dir(follow_symlinks=False)
+
+
+def _same_file(source: os.DirEntry, copy: os.DirEntry | None) -> bool:
+    """A copy keeps its source's size, time and mode, so equal ones are unchanged."""
+    if copy is None or source.is_symlink() or copy.is_symlink():
+        return False
+    ours, theirs = source.stat(), copy.stat()
+    return (ours.st_size, ours.st_mtime_ns, ours.st_mode) == (
+        theirs.st_size,
+        theirs.st_mtime_ns,
+        theirs.st_mode,
+    )
+
+
 def _mirrored(source: Path, destination: Path) -> None:
-    """The subtree as it is now, with anything deleted since gone from the copy."""
-    if destination.exists():
-        shutil.rmtree(destination)
-    shutil.copytree(source, destination, symlinks=True)
+    """The subtree as it is now, with anything deleted since gone from the copy.
+
+    Only what changed is written. A nightly that deleted and copied the whole
+    tree also made git hash every file again to find the few that differ.
+    """
+    destination.mkdir(parents=True, exist_ok=True)
+    wanted, copied = _entries(source), _entries(destination)
+    for name, copy in list(copied.items()):
+        if name not in wanted or _is_directory(copy) != _is_directory(wanted[name]):
+            _removed(destination / name)
+            del copied[name]
+    for name, entry in wanted.items():
+        target = destination / name
+        if _is_directory(entry):
+            _mirrored(source / name, target)
+        elif not _same_file(entry, copied.get(name)):
+            if os.path.lexists(target):
+                target.unlink()
+            shutil.copy2(source / name, target, follow_symlinks=False)
 
 
 def _committed(root: Path, message: str) -> str:
