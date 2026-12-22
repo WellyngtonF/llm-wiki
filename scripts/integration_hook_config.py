@@ -721,6 +721,20 @@ def _claude_finish(template: Mapping[str, object]):
     return finish
 
 
+CLAUDE_USER_SETTINGS_ID = "claude-user-settings"
+CLAUDE_PROFILE_ID_PREFIX = "claude-profile-settings-"
+
+
+def claude_profile_id(profile: Path) -> str:
+    """The resource id of a second Claude profile's settings (ADR 0024).
+
+    A profile lives wherever the user put it, so the id is a digest of its path; the
+    record's locator carries the path itself.
+    """
+    path = str(_absolute_destination(profile)).encode("utf-8")
+    return CLAUDE_PROFILE_ID_PREFIX + hashlib.sha256(path).hexdigest()[:16]
+
+
 def claude_settings_resource(
     destination: Path,
     template: Mapping[str, object],
@@ -728,6 +742,7 @@ def claude_settings_resource(
     state_root: Path,
     *,
     config_existed: bool | None = None,
+    resource_id: str = CLAUDE_USER_SETTINGS_ID,
 ) -> ManagedResource:
     """Own our Claude hook blocks and the two environment keys, nothing else.
 
@@ -742,7 +757,7 @@ def claude_settings_resource(
         **provider_environment(),
     }
     return _hook_family_resource(
-        resource_id="claude-user-settings",
+        resource_id=resource_id,
         kind="claude_settings_fragment",
         path=path,
         family=CLAUDE_FAMILY,

@@ -644,6 +644,27 @@ if ($claudeDetected) {
     } else {
         $agents += "Claude Code: not wired (install transaction failed)"
     }
+    # Every other Claude profile T3 Code runs (ADR 0024). Step 6 wrote its hooks.
+    $claudeProfilesStatus = "unknown"
+    try {
+        $claudeProfileArgs = @(
+            "run", "--locked", "--no-sync", "--directory", $VAULT_ROOT,
+            "python", (Join-Path $VAULT_ROOT "scripts\claude_profile_install.py"),
+            "--home", $env:USERPROFILE, "--root", $VAULT_ROOT
+        )
+        if ($SharedMcp) { $claudeProfileArgs += "--shared" }
+        $claudeProfilesResult = Invoke-NativeCommand uv $claudeProfileArgs -CaptureOutput
+        $claudeProfilesStatus = ($claudeProfilesResult | ConvertFrom-Json).status
+    } catch {
+        $claudeProfilesStatus = "unknown"
+    }
+    if ($claudeProfilesStatus -eq "active" -and $claudeAutomatic) {
+        Ok "Claude hooks and MCP configured in every other Claude profile"
+        $agents += "Claude Code, other profiles: active automatic"
+    } elseif ($claudeProfilesStatus -ne "not_detected") {
+        Warn "Another Claude profile is not fully wired (status: $claudeProfilesStatus); run doctor for the list."
+        $agents += "Claude Code, other profiles: conflict or unverified"
+    }
 }
 
 if ($agents.Count -eq 0) {

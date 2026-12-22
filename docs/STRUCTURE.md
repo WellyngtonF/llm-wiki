@@ -288,7 +288,10 @@ The manifest owns recognized LLM-Wiki profile fragments, Windows user root varia
 native scheduler resources, an explicitly selected cron block, and bounded structural
 fragments in the Claude Code, Codex and Antigravity user configuration files. Antigravity
 has one fragment per installation: `antigravity-user-hooks` for `~/.gemini`, and
-`antigravity-t3-hooks-<instance>` for each T3 Code instance (ADR 0010). A Cursor
+`antigravity-t3-hooks-<instance>` for each T3 Code instance (ADR 0010). Claude Code has
+one per Claude profile: `claude-user-settings` for `~/.claude`, and
+`claude-profile-settings-<digest of its path>` for each further configuration directory
+a T3 Code provider instance names (ADR 0024). A Cursor
 fragment written by an install before 2026-08-26 stays removable. It records exact
 source identity and digests but does not claim that a dirty local checkout is an
 immutable release. Other agent configuration, Git push protection, code upgrade, full
@@ -595,7 +598,8 @@ or nonzero active state remains fail-closed.
   crystallize-playbook, bridge-promote-insight, session-memory-compile,
   session-memory-review).
 - `rules/` — 3 rule files (wiki-files, raw-files, output-files).
-- `integrations/` — thin host wiring: claude-code (settings.json), codex
+- `integrations/` — thin host wiring: claude-code (settings.json, one copy per
+  Claude profile, ADR 0024), codex
   (hooks.json) and antigravity (hooks.json, ADR 0010). MCP is the common read/action interface.
   `integrations/obsidian/` holds viewer CSS only (the claims-ledger snippet);
   nothing an agent needs depends on Obsidian (ADR 0003).

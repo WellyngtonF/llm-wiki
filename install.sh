@@ -767,6 +767,26 @@ if [ "$CLAUDE_SETTINGS" -eq 1 ]; then
     warn "  claude mcp add --scope user llm-wiki -- uv run --locked --no-sync --directory $VAULT_ROOT python scripts/mcp_server.py"
   fi
   AGENT_STATUSES+=("$(claude_status_line "$CLAUDE_MCP_STATE")")
+  # Every other Claude profile T3 Code runs (ADR 0024). Step 6 wrote its hooks.
+  CLAUDE_PROFILE_ARGS=()
+  if [ "$SHARED_MCP" -eq 1 ]; then
+    CLAUDE_PROFILE_ARGS+=(--shared)
+  fi
+  CLAUDE_PROFILES_RESULT="$(uv run --locked --no-sync --directory "$VAULT_ROOT" python \
+    "$VAULT_ROOT/scripts/claude_profile_install.py" --home "$HOME" --root "$VAULT_ROOT" \
+    ${CLAUDE_PROFILE_ARGS[@]+"${CLAUDE_PROFILE_ARGS[@]}"} 2>/dev/null || echo '{}')"
+  CLAUDE_PROFILES_STATUS="$(python3 -c 'import json, sys; print(json.loads(sys.argv[1]).get("status", "unknown"))' "$CLAUDE_PROFILES_RESULT" 2>/dev/null || echo unknown)"
+  case "$CLAUDE_PROFILES_STATUS" in
+    not_detected) : ;;
+    active)
+      ok "Claude hooks and MCP configured in every other Claude profile"
+      AGENT_STATUSES+=("Claude Code, other profiles: active automatic")
+      ;;
+    *)
+      warn "The llm-wiki MCP entry is missing or not ours in another Claude profile (status: $CLAUDE_PROFILES_STATUS); run doctor for the list."
+      AGENT_STATUSES+=("Claude Code, other profiles: hooks active; MCP unverified")
+      ;;
+  esac
 fi
 
 if [ "${#AGENT_STATUSES[@]}" -eq 0 ]; then

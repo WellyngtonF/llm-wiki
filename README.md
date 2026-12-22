@@ -250,7 +250,7 @@ LLM Wiki detects installed agents during install and reports whether integration
 |-------|--------|-------------|-----|
 | **OpenCode** | Automatic when configuration verifies | MCP + thin JS lifecycle plugin | MCP provides reads/actions; the plugin forwards lifecycle events to `integration_adapter.py` |
 | **Codex CLI** | Automatic when configuration verifies; review hook trust in `/hooks` | MCP + official lifecycle hooks | MCP provides reads/actions; hooks forward lifecycle events |
-| **Claude Code** | Automatic when settings merge verifies | MCP + thin settings.json hooks | MCP provides reads/actions; five hooks forward lifecycle events |
+| **Claude Code** | Automatic when settings merge verifies (`~/.claude` and every T3 Code Claude profile) | MCP + thin settings.json hooks | MCP provides reads/actions; five hooks forward lifecycle events (ADR 0024) |
 | **Antigravity** | Automatic when configuration verifies (standalone and T3 Code) | MCP + lifecycle hooks | MCP provides reads/actions; three hooks forward lifecycle events (ADR 0010) |
 | **Obsidian** | Viewer only | Optional Markdown viewer | Open the vault directly; no Obsidian UI or ingestion feature is required |
 

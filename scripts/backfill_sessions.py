@@ -6,6 +6,11 @@ writes the same record the live capture writes, through the same transaction and
 the same DLP boundary. Nothing is deleted and nothing is moved: the transcript
 stays where it is.
 
+A transcript is read whole, line by line. A conversation longer than one record
+holds becomes several: `<session>`, `<session>-part-02`, and so on. A subagent's
+transcript is not a session: it carries its parent's session id, and live capture
+does not record it either.
+
 It is a command, not a nightly step, because the cost is the operator's to
 accept: the dry run prints how many sessions, how many bytes, and what is already
 there, and writes nothing until `--apply`.
@@ -21,6 +26,7 @@ import argparse
 import json
 import sys
 import time
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -29,6 +35,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from host_transcripts import host_transcript_roots  # noqa: E402
 from memory_state import ROOT  # noqa: E402
 from session_evidence import (  # noqa: E402
+    MAX_EVIDENCE_BYTES,
     evidence_relative_path,
     render_transcript,
     write_session_evidence,
@@ -36,9 +43,14 @@ from session_evidence import (  # noqa: E402
 
 # Where the hosts keep their sessions, a moved `CLAUDE_CONFIG_DIR` or `CODEX_HOME` included.
 DEFAULT_SOURCE_ROOTS = host_transcript_roots()
-# One transcript can be tens of megabytes; the record itself is bounded to 512 KB
-# by the writer, so reading more than this only costs time.
+# How much of one line, or of a transcript that is not JSON lines, is read.
 MAX_TRANSCRIPT_BYTES = 8 * 1024 * 1024
+# How much conversation one record takes: the writer's bound, less its header and
+# what redaction may add.
+PART_BYTES = MAX_EVIDENCE_BYTES - 32 * 1024
+SUBAGENTS_DIRECTORY = "subagents"
+# T3 Code's worktrees: `<home>/.t3/worktrees/<main checkout's folder name>/<worktree>`.
+T3_WORKTREES = (".t3", "worktrees")
 MAX_TRANSCRIPTS = 10_000
 TRANSCRIPT_SUFFIXES = (".jsonl", ".json")
 # A memory call runs from a temporary directory with this prefix
@@ -103,7 +115,7 @@ def _transcripts_under(root: Path) -> list[Path]:
 def _conversation_file(path: Path) -> bool:
     if not path.is_file() or path.suffix.casefold() not in TRANSCRIPT_SUFFIXES:
         return False
-    return not _memory_call(path)
+    return SUBAGENTS_DIRECTORY not in path.parts and not _memory_call(path)
 
 
 def _memory_call(path: Path) -> bool:
@@ -182,18 +194,81 @@ def _record_session_id_field(line: str) -> str:
     return _text(_field(record, "sessionId")) or _text(_field(_field(record, "payload"), "id"))
 
 
-def _read_transcript(path: Path) -> str:
+def _said_lines(path: Path) -> Iterator[tuple[str, int]]:
+    """(line, size of what it renders to) for every line that says something."""
+    with path.open("r", encoding="utf-8", errors="ignore") as handle:
+        for line in handle:
+            size = len(render_transcript(line).encode("utf-8")) if line[:1] == "{" else 0
+            if size:
+                yield line, size
+
+
+def _transcript_parts(path: Path) -> list[str]:
+    """The conversation's own lines, cut where a record would be full."""
+    parts: list[list[str]] = []
+    filled = PART_BYTES
+    for line, size in _said_lines(path):
+        if filled + size > PART_BYTES:
+            parts.append([])
+            filled = 0
+        parts[-1].append(line)
+        filled += size + 2
+    return ["".join(lines) for lines in parts]
+
+
+def _read_transcript(path: Path) -> list[str]:
+    """The texts to record, one per record; none when nothing was said."""
     try:
+        parts = _transcript_parts(path)
+        if parts:
+            return parts
         with path.open("r", encoding="utf-8", errors="ignore") as handle:
-            return handle.read(MAX_TRANSCRIPT_BYTES)
+            text = handle.read(MAX_TRANSCRIPT_BYTES)
     except OSError:
-        return ""
+        return []
+    return [text] if render_transcript(text).strip() else []
 
 
-def _fields(path: Path, day: str) -> dict[str, object]:
+def _part_session(session: str, index: int) -> str:
+    return session if index == 0 else f"{session}-part-{index + 1:02d}"
+
+
+def _host(path: Path) -> str:
+    """Codex names its files `rollout-…`; a Claude directory can be called anything."""
+    return "codex" if path.name.startswith("rollout-") or ".codex" in path.parts else "claude"
+
+
+def _t3_worktree_owner(directory: Path) -> str:
+    """The checkout name a T3 worktree path carries, still there once it is removed."""
+    parts = directory.parts
+    for index in range(len(parts) - 2):
+        if parts[index : index + 2] == T3_WORKTREES:
+            return parts[index + 2]
+    return ""
+
+
+def _project(vault: Path, cwd: str) -> str | None:
+    """The registered project the session worked in, as live capture names it."""
+    from work_state import placement_of, placements
+
+    if not cwd:
+        return None
+    directory = Path(cwd)
+    try:
+        if directory.is_dir():
+            return placement_of(vault, directory).project
+        owner = _t3_worktree_owner(directory)
+        named = {item.project for item in placements(vault) if item.repository.name == owner}
+    except (OSError, ValueError):
+        return None
+    return named.pop() if len(named) == 1 else None
+
+
+def _fields(path: Path, day: str, vault: Path = ROOT) -> dict[str, object]:
     return {
         "session": _record_session_id(path),
-        "host": "claude" if ".claude" in path.parts else "codex",
+        "project": _project(vault, _first_cwd(path)),
+        "host": _host(path),
         "event": "backfill",
         # The local day, as live capture records it; no offset is claimed for a
         # timestamp the transcript itself did not carry.
@@ -206,34 +281,39 @@ def _record_exists(vault: Path, day: str, session: str) -> bool:
     return (vault / evidence_relative_path(day, session)).exists()
 
 
-def _plan_one(vault: Path, path: Path, outcome: Outcome) -> tuple[str, str] | None:
-    """(day, transcript) when this session is worth a record, else None."""
+def _plan_one(vault: Path, path: Path, outcome: Outcome) -> tuple[str, list[str]] | None:
+    """(day, one text per record) when this session is worth keeping, else None."""
     outcome.scanned += 1
     day = _session_day(path)
     if _record_exists(vault, day, _record_session_id(path)):
         outcome.present += 1
         return None
-    transcript = _read_transcript(path)
-    if not render_transcript(transcript).strip():
+    parts = _read_transcript(path)
+    if not parts:
         outcome.empty += 1
         return None
-    return day, transcript
+    return day, parts
 
 
-def _write_one(vault: Path, path: Path, day: str, transcript: str, outcome: Outcome) -> None:
-    written = write_session_evidence(vault, _fields(path, day), transcript)
-    if written is None:
-        outcome.refused += 1
-        outcome.refused_sessions.append(path.stem)
-        return
-    outcome.written += 1
-    outcome.bytes_written += written.stat().st_size
+def _write_one(vault: Path, path: Path, day: str, parts: list[str], outcome: Outcome) -> None:
+    """The first part last: its name is what says the session is recorded."""
+    fields = _fields(path, day, vault)
+    session = str(fields["session"])
+    for index in reversed(range(len(parts))):
+        named = {**fields, "session": _part_session(session, index)}
+        written = write_session_evidence(vault, named, parts[index])
+        if written is None:
+            outcome.refused += 1
+            outcome.refused_sessions.append(path.stem)
+            return
+        outcome.written += 1
+        outcome.bytes_written += written.stat().st_size
 
 
-def _count_one(transcript: str, outcome: Outcome) -> None:
-    """The dry run counts the record it would write, without writing it."""
-    outcome.written += 1
-    outcome.bytes_written += len(render_transcript(transcript).encode("utf-8"))
+def _count_one(parts: list[str], outcome: Outcome) -> None:
+    """The dry run counts the records it would write, without writing them."""
+    outcome.written += len(parts)
+    outcome.bytes_written += sum(len(render_transcript(part).encode("utf-8")) for part in parts)
 
 
 def backfill(vault: Path, roots: tuple[Path, ...], *, apply: bool) -> Outcome:
@@ -245,11 +325,11 @@ def backfill(vault: Path, roots: tuple[Path, ...], *, apply: bool) -> Outcome:
         planned = _plan_one(vault, path, outcome)
         if planned is None:
             continue
-        day, transcript = planned
+        day, parts = planned
         if not apply:
-            _count_one(transcript, outcome)
+            _count_one(parts, outcome)
             continue
-        _write_one(vault, path, day, transcript, outcome)
+        _write_one(vault, path, day, parts, outcome)
     return outcome
 
 
