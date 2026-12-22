@@ -2124,6 +2124,11 @@ class _SimilarNoteSearch:
         self._encoder: object | None = None
         self.unavailable: str | None = None
 
+    def encoder(self) -> object:
+        """One encoder for the run: the shared server's while it answers."""
+        self._encoder = self._encoder or _query_encoder()
+        return self._encoder
+
     def ranked(self, query: str) -> tuple[str, ...]:
         if self._root != ROOT:
             self.reset()
@@ -2131,8 +2136,7 @@ class _SimilarNoteSearch:
             return ()
         if query not in self._ranked:
             try:
-                self._encoder = self._encoder or _query_encoder()
-                self._ranked[query] = _searched_note_paths(query, self._encoder)
+                self._ranked[query] = _searched_note_paths(query, self.encoder())
             except _NoVectors as reason:
                 return self._give_up(str(reason))
             except Exception as error:  # noqa: BLE001 - retrieval only enriches the prompt
@@ -2156,6 +2160,18 @@ def _query_encoder():
     import search_memory
 
     return search_memory.shared_query_encoder()
+
+
+# On macOS the reranker would load on the GPU for this one short process, about
+# 1 GB for a few claims. It never ran there before ADR 0017 either, so the fused
+# order this search has always had on a Mac stands.
+RERANK_CONTRADICTION_CONTEXT = sys.platform != "darwin"
+
+
+def _contradiction_context(query: str, limit: int) -> Sequence[Mapping[str, object]]:
+    return default_secondary_search(
+        ROOT, query, limit, SIMILAR_NOTE_SEARCH.encoder(), RERANK_CONTRADICTION_CONTEXT
+    )
 
 
 def _searched_note_paths(query: str, encoder: object) -> tuple[str, ...]:
@@ -4377,7 +4393,7 @@ class _ApplyPlan:
             coordinator=self.coordinator,
             source_page=source_page,
             secondary_search=lambda query, limit: review_secondary_context(
-                query, default_secondary_search(ROOT, query, limit), root=ROOT
+                query, _contradiction_context(query, limit), root=ROOT
             ),
         )
 

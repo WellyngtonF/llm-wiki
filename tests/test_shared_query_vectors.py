@@ -204,3 +204,45 @@ def test_only_a_resident_mac_server_keeps_the_encoder_off_the_gpu(
     search_memory._get_embedder()
 
     assert loaded[0].get("device") == device
+
+
+def test_the_contradiction_check_uses_the_encoder_it_is_given(monkeypatch) -> None:
+    import contradiction_pipeline
+    import search_memory
+
+    asked: list[dict] = []
+    monkeypatch.setattr(
+        search_memory, "search", lambda _query, **options: asked.append(options) or []
+    )
+    encoder = object()
+    contradiction_pipeline.default_secondary_search(
+        search_memory.ROOT, "a claim", 5, encoder, False
+    )
+    contradiction_pipeline.default_secondary_search(search_memory.ROOT, "a claim", 5)
+
+    assert asked[0]["generation_embedder"] is encoder
+    assert asked[0]["generation_model_id"] == search_memory.EMBEDDING_MODEL
+    assert asked[0]["rerank"] is False
+    assert "generation_embedder" not in asked[1]
+    assert asked[1]["rerank"] is True
+
+
+def test_one_compile_run_holds_one_encoder(monkeypatch) -> None:
+    import compile_memory
+
+    made: list[object] = []
+    monkeypatch.setattr(
+        compile_memory, "_query_encoder", lambda: made.append(object()) or made[-1]
+    )
+    passed: list[tuple] = []
+    monkeypatch.setattr(
+        compile_memory, "default_secondary_search", lambda *args: passed.append(args) or []
+    )
+    monkeypatch.setattr(
+        compile_memory, "SIMILAR_NOTE_SEARCH", compile_memory._SimilarNoteSearch()
+    )
+    for claim in ("one", "two"):
+        compile_memory._contradiction_context(claim, 5)
+
+    assert len(made) == 1
+    assert {args[3] for args in passed} == {made[0]}

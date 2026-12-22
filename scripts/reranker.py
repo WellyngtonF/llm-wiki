@@ -1,7 +1,8 @@
 """Cross-encoder reranker for precision search.
 
 Re-ranks fused candidates using a cross-encoder that scores each
-(query, document) pair jointly. Runs on CPU via ONNX Runtime when available.
+(query, document) pair jointly: int8 on the CPU, or half precision on Apple's
+GPU, where int8 does not run (`reranker_metal`, ADR 0017).
 
 Install: uv sync --locked --no-default-groups --inexact --extra reranker
 The default is the approved `BAAI/bge-reranker-v2-m3` at its pinned revision;
@@ -10,13 +11,17 @@ or `LLMWIKI_RERANKER_MODEL=off` to run without one.
 """
 from __future__ import annotations
 
+import contextlib
 import math
 import os
 import re
+import threading
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from typing import Any, NamedTuple
 
+import reranker_metal
+from idle_release import IdleRelease
 from provenance import authority_weight, type_weight
 
 # Lazy-loaded model + tokenizer cache (kept together), and the reason the one
@@ -25,6 +30,10 @@ from provenance import authority_weight, type_weight
 # `search_memory._get_embedder` records its reason the same way).
 _reranker_bundle: dict[str, Any] | None = None
 _reranker_unavailable_reason: str | None = None
+_load_lock = threading.Lock()
+# How long the model on Apple's GPU stays loaded with no question. Loading it
+# again takes 0.2 s with its file in the system's cache and about 2 s without.
+METAL_IDLE_SECONDS = 600.0
 
 IMMUTABLE_REVISION = re.compile(r"^[0-9a-f]{40}$")
 # The product default (owner's decision 2026-09-10): the matrix-approved
@@ -94,6 +103,39 @@ def _have_reranker_deps() -> bool:
 
 
 def _loaded_bundle(model_name: str, revision: str) -> dict[str, Any]:
+    """The pinned cross-encoder, at the precision this machine runs."""
+    if requested_precision() != FP32 and reranker_metal.supported(model_name, revision):
+        return _metal_bundle(model_name, revision)
+    return _cpu_bundle(model_name, revision)
+
+
+def _metal_bundle(model_name: str, revision: str) -> dict[str, Any]:
+    model = reranker_metal.MetalCrossEncoder(
+        model_name, revision, lambda: _encoder_tokenizer(model_name, revision)
+    )
+    return {
+        "logits": model.logits,
+        "depth": reranker_metal.DEPTH,
+        "model_id": model_name,
+        "model_revision": revision,
+        "precision": reranker_metal.PRECISION,
+    }
+
+
+def _encoder_tokenizer(model_name: str, revision: str) -> Any | None:
+    """The question encoder's tokenizer, when it is loaded and splits text the same.
+
+    That is known for the two product defaults only: the same vocabulary, and
+    the same tokens for 1,014 passages in several scripts (2026-12-22).
+    """
+    if (model_name, revision) != (DEFAULT_RERANKER_MODEL, DEFAULT_RERANKER_REVISION):
+        return None
+    from search_memory import loaded_default_tokenizer
+
+    return loaded_default_tokenizer()
+
+
+def _cpu_bundle(model_name: str, revision: str) -> dict[str, Any]:
     """The pinned cross-encoder, loaded from local files only.
 
     Loaded through `transformers`, the library the approved model matrix names
@@ -195,12 +237,41 @@ def _load_reranker_bundle() -> dict[str, Any] | None:
     identity = _loadable_identity()
     if identity is None:
         return None
-    try:
-        _reranker_bundle = _loaded_bundle(*identity)
-    except Exception as exc:  # noqa: BLE001 - an unloadable reranker degrades one stage
-        _reranker_unavailable_reason = f"{type(exc).__name__}: {exc}"[:512]
-        return None
-    return _reranker_bundle
+    with _load_lock:
+        if _reranker_bundle is not None:
+            return _reranker_bundle
+        try:
+            _reranker_bundle = _loaded_bundle(*identity)
+        except Exception as exc:  # noqa: BLE001 - an unloadable reranker degrades one stage
+            _reranker_unavailable_reason = f"{type(exc).__name__}: {exc}"[:512]
+            return None
+        return _reranker_bundle
+
+
+def _release_metal_bundle() -> None:
+    global _reranker_bundle
+    _reranker_bundle = None
+    reranker_metal.give_memory_back()
+
+
+_metal_residency = IdleRelease(
+    _release_metal_bundle, METAL_IDLE_SECONDS, "reranker-idle-release"
+)
+
+
+@contextlib.contextmanager
+def _resident_bundle() -> Iterator[dict[str, Any] | None]:
+    """The bundle, held loaded while it scores."""
+    with _metal_residency.in_use():
+        bundle = _get_reranker_bundle()
+        _release_when_idle(bundle)
+        yield bundle
+
+
+def _release_when_idle(bundle: Mapping[str, Any] | None) -> None:
+    """Only the GPU's memory is released; a CPU bundle stays, as before."""
+    if bundle is not None and bundle.get("precision") == reranker_metal.PRECISION:
+        _metal_residency.watch()
 
 
 def _loadable_identity() -> tuple[str, str] | None:
@@ -352,6 +423,8 @@ def _require_time(deadline: float | None) -> None:
 
 def _batch_logits(bundle: Mapping[str, Any], pairs: list) -> list[float]:
     """Raw logits for one batch, padded to the longest passage it contains."""
+    if "logits" in bundle:
+        return bundle["logits"](pairs)
     import torch
 
     queries = [pair[0] for pair in pairs]
@@ -517,23 +590,28 @@ def _kept_tail(
 
 
 def _scoring_for(
-    head: Sequence[Mapping[str, Any]],
+    documents: Sequence[Mapping[str, Any]],
     query: str,
     text_field: str,
-    scorer: Any | None,
-    model_id: str | None,
-    model_revision: str | None,
-    deadline: float | None = None,
-) -> _Scoring | None:
-    """None means there is no reranker at all, which is not a failure."""
-    if scorer is not None:
-        return _score_with_scorer(
-            scorer, head, query, text_field, model_id, model_revision
-        )
-    bundle = _get_reranker_bundle()
-    if bundle is None:
-        return None
-    return _score_with_bundle(bundle, head, query, text_field, deadline)
+    depth: int | None,
+    deadline: float | None,
+) -> tuple[_Scoring | None, int]:
+    """The scores and the depth they reach.
+
+    None means there is no reranker at all, which is not a failure.
+    """
+    with _resident_bundle() as bundle:
+        reached = _depth_reached(depth, bundle)
+        if bundle is None:
+            return None, reached
+        head = documents[:reached]
+        return _score_with_bundle(bundle, head, query, text_field, deadline), reached
+
+
+def _depth_reached(asked: int | None, bundle: Mapping[str, Any] | None) -> int:
+    if asked is None:
+        asked = (bundle or {}).get("depth", DEFAULT_RERANK_DEPTH)
+    return max(1, int(asked))
 
 
 def rerank(
@@ -542,7 +620,7 @@ def rerank(
     limit: int = 10,
     text_field: str = "summary",
     *,
-    depth: int = DEFAULT_RERANK_DEPTH,
+    depth: int | None = None,
     scorer: Any | None = None,
     model_id: str | None = None,
     model_revision: str | None = None,
@@ -553,16 +631,21 @@ def rerank(
     ``scorer`` is an optional callable(list[tuple[str,str]]) -> list[float]
     used by tests as a deterministic fake cross-encoder.
 
+    ``depth`` defaults to what the loaded model can score in its time.
+
     ``deadline`` is a `time.monotonic` instant. Past it the stage is abandoned
     and every document keeps its fused order, marked `reranker_deadline`.
     """
     if not documents or not query.strip():
         return _limited(documents, limit)
     started = time.perf_counter()
-    depth = max(1, int(depth))
-    scoring = _scoring_for(
-        documents[:depth], query, text_field, scorer, model_id, model_revision, deadline
-    )
+    if scorer is None:
+        scoring, depth = _scoring_for(documents, query, text_field, depth, deadline)
+    else:
+        depth = _depth_reached(depth, None)
+        scoring = _score_with_scorer(
+            scorer, documents[:depth], query, text_field, model_id, model_revision
+        )
     if scoring is None:
         _mark_not_applied(documents, "reranker_unavailable")
         return _limited(documents, limit)
@@ -584,7 +667,8 @@ def _reranked(
 
 def reranker_available() -> bool:
     """Quick probe: is the reranker model loaded and ready?"""
-    return _get_reranker_bundle() is not None
+    with _resident_bundle() as bundle:
+        return bundle is not None
 
 
 if __name__ == "__main__":

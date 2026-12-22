@@ -1330,17 +1330,31 @@ def _scan_secondary_pages(
 
 
 def default_secondary_search(
-    root: Path, query: str, limit: int
+    root: Path,
+    query: str,
+    limit: int,
+    encoder: Callable[[Sequence[str]], object] | None = None,
+    rerank: bool = True,
 ) -> Sequence[Mapping[str, object]]:
+    """Pages a claim may contradict. `encoder` replaces this process's own model."""
+    from search_memory import EMBEDDING_MODEL, EMBEDDING_MODEL_REVISION, search
     from search_memory import ROOT as search_root
-    from search_memory import search
 
     bounded_limit = max(0, min(limit, 5))
     if bounded_limit == 0:
         return ()
     root = root.resolve()
     if root == search_root.resolve():
-        return search(query, limit=bounded_limit)
+        if encoder is None:
+            return search(query, limit=bounded_limit, rerank=rerank)
+        return search(
+            query,
+            limit=bounded_limit,
+            rerank=rerank,
+            generation_embedder=encoder,
+            generation_model_id=EMBEDDING_MODEL,
+            generation_model_revision=EMBEDDING_MODEL_REVISION,
+        )
     return _scan_secondary_pages(root, query, bounded_limit)
 
 
