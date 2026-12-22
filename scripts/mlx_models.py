@@ -25,15 +25,16 @@ import sys
 import threading
 from collections import OrderedDict
 from collections.abc import Callable, Sequence
+from functools import partial
 from pathlib import Path
 from typing import Any
 
 import model_cache
 
+# As many candidates, and as much of each, as the other GPU path reads (ADR 0017).
+from reranker_metal import DEPTH, MAX_TOKENS  # noqa: F401 - read as `engine.DEPTH`
+
 PRECISION = "int8-mlx"
-# As many candidates as the other GPU path reads (ADR 0017).
-DEPTH = 20
-MAX_TOKENS = 512
 WEIGHTS_FILE = "model.safetensors"
 TOKENIZER_FILE = "sentencepiece.bpe.model"
 CONFIG_FILE = "config.json"
@@ -48,13 +49,13 @@ PAD_MULTIPLE = 32
 BUFFER_CACHE_BYTES = 32 << 20
 # MLX computes only when asked, and holds every intermediate until then. Asked
 # every few layers, the reranker's peak falls from 832 to 444 MB; the numbers
-# are the same.
-LAYERS_AT_A_TIME = 4
+# are the same. Each group is compiled, and the next is described while one
+# still runs, which takes a tenth off the time.
+LAYERS_AT_A_TIME = 3
 # Scores kept for batches already seen, as many as 32 questions send.
 REMEMBERED_BATCHES = 320
 
 START, PAD, END, UNKNOWN = 0, 1, 2, 3
-TRAILING_SPACE = 6
 # RoBERTa counts positions from the one after the padding token's; BERT from zero.
 FIRST_POSITION = {"xlm-roberta": 2, "bert": 0}
 
@@ -117,12 +118,10 @@ class Tokenizer:
 
     def ids(self, text: str) -> list[int]:
         # The models number every piece one higher than the file does, to make
-        # room for the padding token. SentencePiece drops a trailing space and
-        # the models' own tokenizer keeps one.
-        found = [piece + 1 if piece else UNKNOWN for piece in self._pieces.encode(text)]
-        if found and text[-1].isspace():
-            found.append(TRAILING_SPACE)
-        return found
+        # room for the padding token. U+0085 is whitespace to them and not to
+        # SentencePiece.
+        pieces = self._pieces.encode(text.replace("\x85", " "))
+        return [piece + 1 if piece else UNKNOWN for piece in pieces]
 
 
 def single(ids: Sequence[int]) -> list[int]:
@@ -288,6 +287,10 @@ class _Encoder:
             )
             for index in range(config["num_hidden_layers"])
         ]
+        self._groups = [
+            mx.compile(partial(_through, self._layers[at : at + LAYERS_AT_A_TIME]))
+            for at in range(0, len(self._layers), LAYERS_AT_A_TIME)
+        ]
 
     def __call__(self, ids: Any) -> Any:
         import mlx.core as mx
@@ -296,11 +299,17 @@ class _Encoder:
         mask = mx.array(ids != PAD)[:, None, None, :]
         words = mx.array(self._words[ids].astype(numpy.float16))
         rows = self._norm(words + self._positions[: ids.shape[1]])
-        for done, layer in enumerate(self._layers, start=1):
-            rows = layer(rows, mask)
-            if done % LAYERS_AT_A_TIME == 0:
-                mx.eval(rows)
+        for group in self._groups:
+            before, rows = rows, group(rows, mask)
+            mx.async_eval(rows)
+            mx.eval(before)
         return rows
+
+
+def _through(layers: Sequence[_Layer], rows: Any, mask: Any) -> Any:
+    for layer in layers:
+        rows = layer(rows, mask)
+    return rows
 
 
 def _padded(rows: list[list[int]]) -> Any:

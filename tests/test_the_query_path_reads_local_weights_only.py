@@ -25,6 +25,7 @@ def _forgotten_model(monkeypatch):
         search_memory, "_embedder_unavailable_reason", None, raising=False
     )
     monkeypatch.setattr(search_memory, "_embedder_announced", set(), raising=False)
+    monkeypatch.setattr(search_memory.mlx_models, "loaded", lambda *_model: None)
 
 
 def _recording_module(calls):

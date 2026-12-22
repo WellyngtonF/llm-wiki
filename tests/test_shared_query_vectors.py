@@ -197,6 +197,7 @@ def test_only_a_resident_mac_server_keeps_the_encoder_off_the_gpu(
     monkeypatch.setitem(sys.modules, "sentence_transformers", module)
     monkeypatch.setattr(search_memory, "_embedder_cache", None)
     monkeypatch.setattr(search_memory, "_encoder_on_cpu", False)
+    monkeypatch.setattr(search_memory.mlx_models, "loaded", lambda *_model: None)
     monkeypatch.setattr(search_memory.sys, "platform", platform)
     if resident:
         search_memory.keep_models_small()

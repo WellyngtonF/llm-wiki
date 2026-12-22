@@ -176,8 +176,34 @@ def test_piece_numbers_become_token_numbers() -> None:
     tokenizer = mlx_models.Tokenizer.__new__(mlx_models.Tokenizer)
     tokenizer._pieces = SimpleNamespace(encode=lambda text: [0, 5] if text.strip() else [])
     assert tokenizer.ids("ab") == [mlx_models.UNKNOWN, 6]
-    assert tokenizer.ids("ab\n") == [mlx_models.UNKNOWN, 6, mlx_models.TRAILING_SPACE]
+    assert tokenizer.ids("ab\n") == [mlx_models.UNKNOWN, 6]
     assert tokenizer.ids("  ") == []
+
+
+@needs_mlx
+@pytest.mark.parametrize(
+    "identity",
+    [
+        (embedding_model.EMBEDDING_MODEL, embedding_model.EMBEDDING_MODEL_REVISION),
+        (reranker.DEFAULT_RERANKER_MODEL, reranker.DEFAULT_RERANKER_REVISION),
+    ],
+)
+def test_a_text_becomes_the_tokens_its_model_was_trained_on(identity) -> None:
+    """A passage ending in a newline had one token too many until 2026-12-22."""
+    if not mlx_models.holds(*identity):
+        pytest.skip("the pinned model is not in the local cache")
+    transformers = pytest.importorskip("transformers")
+    reference = transformers.AutoTokenizer.from_pretrained(
+        identity[0], revision=identity[1], local_files_only=True
+    )
+    ours = mlx_models._opened(*identity)[0]
+    texts = [
+        "", " ", "a", "a ", "a\n", "  a \t\n\n", "a\x85", "a\x85b", "a\u00a0", "a\u3000b\r\n",
+        "# Título\n\nUma linha.\n- outra, com `code()`\n", "日本語 and ﬁ x²\n",
+    ]
+    assert [ours.ids(text) for text in texts] == [
+        reference(text, add_special_tokens=False)["input_ids"] for text in texts
+    ]
 
 
 def _written_model(folder: Path, model_type: str, prefix: str, drop: str | None = None) -> None:

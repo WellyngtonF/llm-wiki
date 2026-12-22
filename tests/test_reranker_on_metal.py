@@ -17,6 +17,8 @@ import reranker_metal  # noqa: E402
 import search_memory  # noqa: E402
 from idle_release import IdleRelease  # noqa: E402
 
+from tests.slow_machine import SHORT_TIMEOUT  # noqa: E402
+
 
 def _wait_until(condition, seconds: float = 5.0) -> bool:
     end = time.monotonic() + seconds
@@ -127,7 +129,7 @@ def test_nothing_is_released_while_it_is_in_use() -> None:
     with held.in_use():
         held.watch()
         assert not released.wait(0.2)
-    assert released.wait(5.0)
+    assert released.wait(SHORT_TIMEOUT)
     inference_threads.settle(5.0)
 
 
