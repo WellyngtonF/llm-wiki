@@ -1067,6 +1067,9 @@ at most 0.04 (`docs/research/2026-09-10-cross-lingual-memory-world-practice.md`)
   CPU) and keeps it resident; a question then pays only the scoring, about 2 s
   for ten passages on four quiet cores and up to 3.5 s on loaded ones. The
   trace reports `reranker_applied`, `reranker_depth` and `reranker_duration_ms`.
+- On an Apple-silicon Mac it runs on the GPU instead, reads the twenty best
+  candidates in about 0.6 s, and leaves memory after 10 minutes without a search.
+  The next search loads it again (`docs/adr/0017-the-reranker-runs-on-apples-gpu-and-leaves-when-idle.md`).
 - The CLI reranks only when asked with `--rerank`: a one-shot process cannot
   amortise the load.
 - Weights are read from the local Hugging Face cache only, like the embedding

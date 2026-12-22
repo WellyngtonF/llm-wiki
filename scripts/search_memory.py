@@ -293,6 +293,11 @@ def _get_embedder():
 _embedder_cache = None
 
 
+def loaded_default_tokenizer():
+    """The encoder's tokenizer when the encoder is loaded, without loading it."""
+    return getattr(_embedder_cache, "tokenizer", None)
+
+
 def _validate_search_limit(value: object) -> int:
     if (
         isinstance(value, bool)

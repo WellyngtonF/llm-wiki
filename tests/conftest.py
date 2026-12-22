@@ -41,6 +41,9 @@ os.environ["LLM_WIKI_ROOT"] = str(VAULT_ROOT)
 # process at exit. Tests of the warm-up call it directly. See
 # `docs/research/2026-09-14-no-model-running-at-exit.md`.
 os.environ.setdefault("LLMWIKI_NO_ENCODER_WARMUP", "1")
+# Nor may a search in a test load the machine's real reranker: its scores would
+# decide an order the test means to fix. A test of the reranker names its own.
+os.environ.setdefault("LLMWIKI_RERANKER_MODEL", "off")
 
 _USE_EXTERNAL_STATE = os.environ.get(
     "LLM_WIKI_TEST_USE_EXTERNAL_STATE", ""

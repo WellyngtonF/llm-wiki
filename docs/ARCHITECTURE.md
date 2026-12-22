@@ -197,7 +197,8 @@ No embedding model, vector cache, or optional package is required in this tier.
 2. **Vector (weight=1.0)**: numpy cosine over the generation's vectors, the same
    `intfloat/multilingual-e5-small` embedding as the semantic tier (embedded, no daemon).
 3. **Graph-neighbor (weight=0.5)**: wikilink adjacency boost.
-4. **Cross-encoder reranker**: bge-reranker-base (ONNX INT8, optional), re-scores top-20.
+4. **Cross-encoder reranker**: bge-reranker-v2-m3, optional. Int8 on the CPU re-scores the top 10;
+   half precision on Apple's GPU re-scores the top 20 (ADR 0017).
 
 **RRF formula**: `score = 2.0/(60+bm25_rank) + 1.0/(60+vector_rank) + 0.5/(60+graph_rank)` for signals that actually return a ranked candidate.
 
@@ -322,7 +323,7 @@ no environment variables.
 ## What v4.0 adds (optional, all behind `--extra` flags)
 
 - **Hybrid vectors** (`--extra hybrid`): in-process numpy vector search, embedded, zero-daemon.
-- **Cross-encoder reranker** (`--extra reranker`): bge-reranker ONNX, re-ranks top-20 results.
+- **Cross-encoder reranker** (`--extra reranker`): bge-reranker-v2-m3, re-ranks the top results.
 - **Code graph** (`--extra code-graph`): lazy tree-sitter parsing of Python,
   JavaScript, TypeScript, Go, Rust, Java, C, C++, Ruby, PHP, C#, and Bash;
   materialized `.scm` queries, call graph, and impact analysis.
