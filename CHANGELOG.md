@@ -36,6 +36,24 @@ Versioning follows [Semantic Versioning](https://semver.org/).
     identified by one `git` call instead of three. The health check no longer imports
     `huggingface_hub`.
 
+- **The same work costs less again: hooks, lint, code index, claims and the shared
+  server.** Every output was compared with the previous one and is the same, except
+  the scores named under Fixed.
+  - The code index of this repository's scripts and tests takes 11.7 s instead of
+    21.6 s, and its database is 5% smaller. The garbage collector waits during a
+    build, SQLite writes from a 4 MB cache, and a parent folder is checked once.
+  - The structural lint takes 3.2 s of CPU instead of 6.6 s. Frontmatter is read by
+    libyaml when a gate proves both readers agree, and a citation is hashed first where
+    it says it points.
+  - The claim index is rebuilt one day at a time: 1.5 s instead of 61 s the first time,
+    0.3 s instead of 3.2 s after that.
+  - A tool-use hook that records takes 0.14 s instead of 0.19 s, and a session start
+    0.28 s instead of 0.35 s. A process inflates a transaction image once and checks a
+    runtime folder's file system once.
+  - The shared server on a Mac peaks at 0.77 GB while it starts instead of 1.05 GB. A
+    repeated question takes 50 ms instead of 310 ms, because it remembers the scores of
+    pairs it has read. `get_context` takes 0.1 s instead of 0.4 s.
+
 - **The reranker runs on Apple-silicon Macs** (ADR 0017). Its int8 precision has no
   engine on macOS, so it never loaded there. It now runs in half precision on the GPU
   and reads 20 candidates. For 86 Portuguese questions over English notes, the right
@@ -59,6 +77,15 @@ Versioning follows [Semantic Versioning](https://semver.org/).
   (ADR 0014), so the hooks read the whole ledger less often.
 
 ### Fixed
+
+- **The MLX models read a text as the tokens they were trained on** (ADR 0018). A
+  passage ending in a space or a newline got one token too many, so its score drifted.
+  The scores are now more than twice as close to PyTorch's.
+
+- **The nightly counts only the queue work it can claim.** A capture's task belongs to
+  the capture worker; counted as the nightly's own, it marked the night as failed. The
+  adoption pass now also wakes that worker, so a task cut short does not wait for the
+  next capture.
 
 - **An update that changes no byte of the state leaves no file behind.** Each one left
   a `.state.json.previous.*.tmp` in `run/`, because POSIX renames nothing when both
