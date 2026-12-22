@@ -57,6 +57,7 @@ from integration_adapter import (  # noqa: E402
     ROOT,
     STATE_ROOT,
 )
+from memory_state import spawn_detached  # noqa: E402
 
 # One pass adopts at most this many intents. The bound is required rather than
 # tidy: the sweeper runs at the head of the capture worker, which is spawned on
@@ -343,7 +344,17 @@ def main(argv: list[str] | None = None) -> int:
     if args.dry_run:
         return _dry_run(args.limit)
     _report(adopt_in_active_vault(limit=args.limit))
+    _wake_capture_worker()
     return 0
+
+
+def _wake_capture_worker() -> None:
+    """Start the one worker that takes capture tasks.
+
+    A capture wakes it, so a task whose worker was cut short waited for the next
+    capture: one waited from an evening to the next morning.
+    """
+    spawn_detached([sys.executable, str(SCRIPTS_DIR / "integration_adapter.py"), "--capture-worker"])
 
 
 def _dry_run(limit: int) -> int:

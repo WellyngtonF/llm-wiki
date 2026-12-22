@@ -180,8 +180,12 @@ _TRIMMABLE_STATE_KEYS = (
 )
 
 
+def _state_text(state: dict[str, Any]) -> str:
+    return json.dumps(state, indent=2, ensure_ascii=False)
+
+
 def _state_bytes(state: dict[str, Any]) -> int:
-    return len(json.dumps(state, indent=2, ensure_ascii=False).encode("utf-8"))
+    return len(_state_text(state).encode("utf-8"))
 
 
 def _evict_oldest(state: dict[str, Any], key: str) -> bool:
@@ -210,8 +214,11 @@ def trim_state_to_budget(state: dict[str, Any]) -> int:
 
 def save_state(state: dict[str, Any]) -> None:
     STATE_DIR.mkdir(parents=True, exist_ok=True)
-    trim_state_to_budget(state)
-    atomic_write(STATE_FILE, json.dumps(state, indent=2, ensure_ascii=False))
+    text = _state_text(state)
+    if len(text.encode("utf-8")) > MAX_STATE_TARGET_BYTES:
+        trim_state_to_budget(state)
+        text = _state_text(state)
+    atomic_write(STATE_FILE, text)
 
 
 def _sharing_violation(exc: PermissionError) -> bool:

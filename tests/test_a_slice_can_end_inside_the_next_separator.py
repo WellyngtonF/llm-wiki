@@ -69,9 +69,9 @@ def test_a_part_is_searched_once_per_day_content(monkeypatch):
     searches = []
     search = evidence_resolver._part_slice_bounds
 
-    def counted(content, digest, content_hash):
+    def counted(content, digest, *rest):
         searches.append(digest)
-        return search(content, digest, content_hash)
+        return search(content, digest, *rest)
 
     monkeypatch.setattr(evidence_resolver, "_part_slice_bounds", counted)
     monkeypatch.setattr(evidence_resolver, "_PART_SLICE_MEMO", type(evidence_resolver._PART_SLICE_MEMO)())

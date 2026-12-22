@@ -15,7 +15,8 @@ ADR 0016 and ADR 0017 left the shared server at 1.3 GB while searches arrive and
 - Measured side by side on the real server, 24 questions each: 620 MB while searches arrive instead of 1,473 MB, and 222 MB after start-up instead of 1,301 MB. It accepts requests after 3.7 s instead of 9.9 s, and the median `recall` takes 1.08 s instead of 1.38 s on a busy machine.
 - After a pause the server holds 0.2 GB instead of 0.8 GB, and the first search takes under a second.
 - Results are the same where it counts. Of 90 Portuguese questions over English notes, the right note came first for 31 and in the first three for 38, exactly as before.
-- Two implementations of one model exist now. The tests compare the small encoder with PyTorch's, and the tokens were compared for the product's two default models only. That is why any other model takes the older path.
+- Two implementations of one model exist now. The tests compare the small encoder with PyTorch's, and the tokens of both default models with their own tokenizer's. No other model was compared, so any other takes the older path.
+- Until later on 2026-12-22 a text ending in a space or a newline got one extra token. It came from comparing with the raw `tokenizer.json`, while PyTorch's path reads through `transformers`, which adds none. Without it, the mean difference from PyTorch's scores over 300 pairs fell from 0.049 to 0.020.
 - `apple` adds about 270 MB of disk and no other package.
 - An update of the code does not install the extra. Until the operator does, nothing changes.
 

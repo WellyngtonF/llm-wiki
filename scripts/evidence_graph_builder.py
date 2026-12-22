@@ -23,13 +23,16 @@ generation remains fully readable.
 
 from __future__ import annotations
 
+import contextlib
+import gc
 import hashlib
 import json
 import math
 import re
 import sqlite3
+import threading
 import time
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import closing
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -676,14 +679,13 @@ def _hash_file(
     return total, digest.hexdigest()
 
 
-def _write_canonical_file(
+def _write_generation_file(
     path: Path,
-    payload: Mapping[str, object],
+    encoded: bytes,
     *,
     deadline: float | None,
     cancelled: Callable[[], bool] | None,
 ) -> None:
-    encoded = canonical_json_bytes(payload)
     with path.open("xb") as handle:
         for offset in range(0, len(encoded), generation_catalog.HASH_CHUNK_BYTES):
             _check_stop(deadline, cancelled)
@@ -742,7 +744,7 @@ def build_full_generation(
     kill_point: str | None = None,
     deadline: float | None = None,
     cancelled: Callable[[], bool] | None = None,
-    incremental_manifest: Mapping[str, object] | None = None,
+    incremental_manifest_bytes: bytes | None = None,
     repository_scope: RepositoryScope | None = None,
     snapshot: corpus_snapshot.CorpusSnapshot | None = None,
     publication_root: Path | None = None,
@@ -790,7 +792,7 @@ def build_full_generation(
         collector_version=collector_version,
         extractor_version=extractor_version,
     )
-    source_manifest, source_manifest_bytes, source_manifest_sha256 = (
+    _, source_manifest_bytes, source_manifest_sha256 = (
         _generation_source_manifest(
             snapshot,
             sources_list,
@@ -853,10 +855,9 @@ def build_full_generation(
         manifest = _write_generation_manifests(
             generation_path,
             database_path,
-            source_manifest=source_manifest,
             source_manifest_bytes=source_manifest_bytes,
             source_manifest_sha256=source_manifest_sha256,
-            incremental_manifest=incremental_manifest,
+            incremental_manifest_bytes=incremental_manifest_bytes,
             search_artifact=search_artifact,
             vectors=vectors,
             generation_id=generation_id,
@@ -1088,10 +1089,9 @@ def _write_generation_manifests(
     generation_path: Path,
     database_path: Path,
     *,
-    source_manifest: Mapping[str, object],
     source_manifest_bytes: bytes,
     source_manifest_sha256: str,
-    incremental_manifest: Mapping[str, object] | None,
+    incremental_manifest_bytes: bytes | None,
     search_artifact: Mapping[str, object] | None,
     vectors: Mapping[str, object] | None,
     generation_id: str,
@@ -1107,18 +1107,16 @@ def _write_generation_manifests(
     cancelled: Callable[[], bool] | None,
 ) -> Mapping[str, object]:
     """Both files are canonical JSON, fsynced, and the directory is fsynced."""
-    _write_canonical_file(
+    _write_generation_file(
         generation_path / "source-manifest.json",
-        source_manifest,
+        source_manifest_bytes,
         deadline=deadline,
         cancelled=cancelled,
     )
-    incremental_manifest_bytes = None
-    if incremental_manifest is not None:
-        incremental_manifest_bytes = canonical_json_bytes(incremental_manifest)
-        _write_canonical_file(
+    if incremental_manifest_bytes is not None:
+        _write_generation_file(
             generation_path / "incremental-manifest.json",
-            incremental_manifest,
+            incremental_manifest_bytes,
             deadline=deadline,
             cancelled=cancelled,
         )
@@ -1148,8 +1146,11 @@ def _write_generation_manifests(
         code_roots=code_roots,
         vectors=vectors,
     )
-    _write_canonical_file(
-        generation_path / "manifest.json", manifest, deadline=deadline, cancelled=cancelled
+    _write_generation_file(
+        generation_path / "manifest.json",
+        canonical_json_bytes(manifest),
+        deadline=deadline,
+        cancelled=cancelled,
     )
     fsync_directory(generation_path)
     return manifest
@@ -1740,6 +1741,34 @@ def _sort_record_ids(records: Mapping[str, list[str]]) -> None:
         record_ids.sort()
 
 
+_building = threading.Lock()
+_builds = 0
+_collected_before = False
+
+
+@contextlib.contextmanager
+def _cycles_left_alone() -> Iterator[None]:
+    """No cycle collection while a build holds millions of live records.
+
+    They are freed by their reference counts. The collector only walked them
+    again and again, a third of the CPU of indexing this repository (2026-12-22).
+    """
+    global _builds, _collected_before
+    with _building:
+        if _builds == 0:
+            _collected_before = gc.isenabled()
+            gc.disable()
+        _builds += 1
+    try:
+        yield
+    finally:
+        with _building:
+            _builds -= 1
+            if _builds == 0 and _collected_before:
+                gc.enable()
+
+
+@_cycles_left_alone()
 def build_incremental_generation(
     catalog: generation_catalog.GenerationCatalog,
     *,
@@ -1834,7 +1863,7 @@ def build_incremental_generation(
     dependency_rows, dependency_total = _record_dependency_rows(
         ownership, entry_by_id, rebuild
     )
-    incremental_manifest = _stored_incremental_manifest(
+    incremental_manifest_bytes = _stored_incremental_manifest(
         reuse_config,
         source_entries,
         dependency_rows,
@@ -1862,7 +1891,7 @@ def build_incremental_generation(
         kill_point=kill_point,
         deadline=deadline,
         cancelled=cancelled,
-        incremental_manifest=incremental_manifest,
+        incremental_manifest_bytes=incremental_manifest_bytes,
         repository_scope=repository_scope,
         snapshot=snapshot,
         publication_root=publication_root,
@@ -2465,8 +2494,8 @@ def _stored_incremental_manifest(
     source_entries: list[dict[str, object]],
     record_dependencies: list[dict[str, object]],
     record_dependencies_total: int,
-) -> dict[str, object] | None:
-    """A manifest too large to store is not a reason to refuse the generation.
+) -> bytes | None:
+    """The bytes to store; a manifest too large to store is not a reason to refuse the generation.
 
     It only buys the next pass its reuse, so the generation is built without one
     and the pass after this starts from a full build instead. Up to v4 that was
@@ -2482,9 +2511,10 @@ def _stored_incremental_manifest(
         "record_dependencies": record_dependencies,
         "record_dependencies_total": record_dependencies_total,
     }
-    if len(canonical_json_bytes(manifest)) > MAX_STORED_INCREMENTAL_MANIFEST_BYTES:
+    encoded = canonical_json_bytes(manifest)
+    if len(encoded) > MAX_STORED_INCREMENTAL_MANIFEST_BYTES:
         return None
-    return manifest
+    return encoded
 
 
 def _incremental_extractor_version(

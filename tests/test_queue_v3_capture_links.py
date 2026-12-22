@@ -96,6 +96,21 @@ def test_capture_claim_ignores_unlinked_tasks(tmp_path: Path) -> None:
     assert lease.kind == "flush"
 
 
+def test_only_the_task_an_ordinary_worker_can_claim_is_counted(tmp_path: Path) -> None:
+    queue = _queue(tmp_path)
+    _capture_binding(
+        queue,
+        _coordinator(tmp_path),
+        operational_ownership.OwnershipRegistry(tmp_path),
+        intent_id="f" * 64,
+        intent_sha256="e" * 64,
+    )
+
+    assert (queue.count_eligible(), queue.claim("worker")) == (0, None)
+    queue.enqueue("query", 1, {"prompt": "ordinary"})
+    assert queue.count_eligible() == 1
+
+
 def _capture_binding(
     queue, coordinator, registry, *, intent_id: str, intent_sha256: str
 ):

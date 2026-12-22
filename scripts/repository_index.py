@@ -554,7 +554,9 @@ def selected_code_roots(
 # --------------------------------------------------------------------------
 
 
-def _collect(root: Path, roots: tuple[str, ...], deadline: float | None):
+def _collect(
+    root: Path, roots: tuple[str, ...], deadline: float | None, *, chunked: bool = True
+):
     """The captured corpus, or a named refusal: a checkout being written is one too.
 
     See `docs/research/2026-09-17-one-checkout-does-not-end-the-pass.md`.
@@ -571,6 +573,7 @@ def _collect(root: Path, roots: tuple[str, ...], deadline: float | None):
             approved_code_roots=roots,
             max_files=MAX_INDEXED_SOURCES,
             deadline=deadline,
+            chunked=chunked,
         )
     except TimeoutError:
         raise
@@ -1018,7 +1021,7 @@ def detect_repository_changes(
 def _detected(catalog, admission: Admission, generation_id, manifest, deadline):
     source_manifest = _verified_source_manifest(catalog, generation_id, manifest)
     roots = tuple((source_manifest.get("policy") or {}).get("code_roots") or ())
-    snapshot = _collect(admission.root, roots, deadline)
+    snapshot = _collect(admission.root, roots, deadline, chunked=False)
     difference = _difference(
         _recorded_hashes(source_manifest), _current_hashes(snapshot)
     )

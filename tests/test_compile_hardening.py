@@ -562,3 +562,36 @@ def test_unusable_receipts_are_discarded_only_when_asked(tmp_path, monkeypatch):
     assert discarded == ["v3-bad.md"]
     assert good.exists()
     assert not bad.exists()
+
+
+def test_a_pass_reads_each_day_once_and_repairs_the_mirror_the_same(vault, monkeypatch):
+    root, state_root = vault
+    first = _daily(root)
+    coordinator, _inputs, _result = _compile(root, state_root, first)
+    _daily(root, "2026-07-15.md", "other")
+    import compile_memory
+
+    args = Namespace(file=None, all=True)
+    repaired: list[dict] = []
+    monkeypatch.setattr(
+        compile_memory,
+        "update_state",
+        lambda change: repaired.append({"compiled_daily_hashes": {}}) or change(repaired[-1]),
+    )
+    read: list[str] = []
+    stable = compile_memory.read_stable_bytes
+    monkeypatch.setattr(
+        compile_memory,
+        "read_stable_bytes",
+        lambda path, *rest, **options: read.append(Path(path).name) or stable(path, *rest, **options),
+    )
+
+    known: dict[str, str | None] = {}
+    compile_memory.select_dailies(args, {}, coordinator=coordinator, known=known)
+    compile_memory._repair_compile_mirror(coordinator, known)
+    assert [name for name in read if name.startswith("2026-")] == [first.name, "2026-07-15.md"]
+
+    compile_memory._repair_compile_mirror(coordinator)
+    assert repaired[0] == repaired[1] == {
+        "compiled_daily_hashes": {first.name: sha256_bytes(first.read_bytes())}
+    }

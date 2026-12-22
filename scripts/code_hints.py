@@ -211,6 +211,7 @@ def export_hints(catalog, scope, state_root: Path, *, deadline: float | None = N
     if graph is None:
         return {"status": "skipped", "reason": "no_generation"}
     try:
+        graph.expect_full_scan()
         rows = _collected_rows(graph, bound)
         routes = _route_rows(graph, bound)
         meta = _meta(scope, str(graph.generation_id), len(rows))

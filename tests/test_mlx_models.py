@@ -176,8 +176,34 @@ def test_piece_numbers_become_token_numbers() -> None:
     tokenizer = mlx_models.Tokenizer.__new__(mlx_models.Tokenizer)
     tokenizer._pieces = SimpleNamespace(encode=lambda text: [0, 5] if text.strip() else [])
     assert tokenizer.ids("ab") == [mlx_models.UNKNOWN, 6]
-    assert tokenizer.ids("ab\n") == [mlx_models.UNKNOWN, 6, mlx_models.TRAILING_SPACE]
+    assert tokenizer.ids("ab\n") == [mlx_models.UNKNOWN, 6]
     assert tokenizer.ids("  ") == []
+
+
+@needs_mlx
+@pytest.mark.parametrize(
+    "identity",
+    [
+        (embedding_model.EMBEDDING_MODEL, embedding_model.EMBEDDING_MODEL_REVISION),
+        (reranker.DEFAULT_RERANKER_MODEL, reranker.DEFAULT_RERANKER_REVISION),
+    ],
+)
+def test_a_text_becomes_the_tokens_its_model_was_trained_on(identity) -> None:
+    """A passage ending in a newline had one token too many until 2026-12-22."""
+    if not mlx_models.holds(*identity):
+        pytest.skip("the pinned model is not in the local cache")
+    transformers = pytest.importorskip("transformers")
+    reference = transformers.AutoTokenizer.from_pretrained(
+        identity[0], revision=identity[1], local_files_only=True
+    )
+    ours = mlx_models._opened(*identity)[0]
+    texts = [
+        "", " ", "a", "a ", "a\n", "  a \t\n\n", "a\x85", "a\x85b", "a\u00a0", "a\u3000b\r\n",
+        "# Título\n\nUma linha.\n- outra, com `code()`\n", "日本語 and ﬁ x²\n",
+    ]
+    assert [ours.ids(text) for text in texts] == [
+        reference(text, add_special_tokens=False)["input_ids"] for text in texts
+    ]
 
 
 def _written_model(folder: Path, model_type: str, prefix: str, drop: str | None = None) -> None:
@@ -315,3 +341,24 @@ def test_the_real_encoder_agrees_with_pytorch() -> None:
     expected = json.loads(answered.stdout.splitlines()[-1])
     for one, other in zip(small, expected):
         assert sum(float(a) * b for a, b in zip(one, other)) > 0.999
+
+
+@needs_mlx
+def test_a_batch_seen_before_is_not_computed_again(toy, monkeypatch) -> None:
+    monkeypatch.setattr(mlx_models, "REMEMBERED_BATCHES", 2)
+    _written_model(toy, "xlm-roberta", "roberta.")
+    model = mlx_models.CrossEncoder("m", "r")
+    computed = []
+    scored = model._scored
+    monkeypatch.setattr(model, "_scored", lambda ids: computed.append(1) or scored(ids))
+    pairs = [("a", "b c d"), ("a", "another one")]
+
+    first = model.logits(pairs)
+    first.append(0.0)
+    assert model.logits(pairs) == first[:-1]
+    assert len(computed) == 1
+    assert model.logits(pairs[::-1]) == pytest.approx(first[1::-1], abs=2e-2)
+    model.logits([("a", "third")])
+    assert len(computed) == 3 and len(model._remembered) == 2
+    model.logits(pairs)
+    assert len(computed) == 4, "the oldest batch was let go"

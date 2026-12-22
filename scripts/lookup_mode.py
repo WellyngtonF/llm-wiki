@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import io
 import json
+import os
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -49,14 +50,31 @@ def count_wiki_pages() -> int:
     """
     if not WIKI.exists():
         return 0
-    skip_parents = editorial_parents_to_skip(WIKI)
-    return sum(1 for p in WIKI.rglob("*.md") if _curated_page(p, skip_parents))
+    skipped = {str(parent) for parent in editorial_parents_to_skip(WIKI)}
+    return _curated_pages_under(str(WIKI), skipped)
 
 
-def _curated_page(p: Path, skip_parents: object) -> bool:
-    if not p.is_file() or p.name in EDITORIAL_NAMES:
+def _curated_pages_under(directory: str, skipped: set[str]) -> int:
+    """Counted from the directory entries: every recall asks this."""
+    try:
+        with os.scandir(directory) as entries:
+            found = list(entries)
+    except OSError:
+        return 0
+    count = 0
+    for entry in found:
+        if entry.is_dir(follow_symlinks=False):
+            if entry.path not in skipped:
+                count += _curated_pages_under(entry.path, skipped)
+        elif _curated_page(entry):
+            count += 1
+    return count
+
+
+def _curated_page(entry: os.DirEntry) -> bool:
+    if not os.path.normcase(entry.name).endswith(".md") or entry.name in EDITORIAL_NAMES:
         return False
-    return not any(sp in p.parents for sp in skip_parents)
+    return entry.is_file()
 
 
 def tier_for(count: int) -> str:

@@ -10,6 +10,7 @@ import math
 import re
 import time
 from bisect import bisect_left
+from collections import deque
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from functools import lru_cache
@@ -249,8 +250,11 @@ def _bounded_values(
     return tuple(retained)
 
 
+_IDENTITY_JSON = json.JSONEncoder(ensure_ascii=True, separators=(",", ":"), sort_keys=True)
+
+
 def _identifier(prefix: str, *parts: object) -> str:
-    payload = json.dumps(parts, ensure_ascii=True, separators=(",", ":"), sort_keys=True)
+    payload = _IDENTITY_JSON.encode(parts)
     return f"code:{prefix}:{hashlib.sha256(payload.encode()).hexdigest()[:32]}"
 
 
@@ -445,6 +449,11 @@ def _top_level_parts(text: str) -> list[str]:
 
 
 def _parameter_names(node: Mapping[str, object]) -> list[str]:
+    return list(_signature_parameters(str(node.get("metadata", {}).get("signature", ""))))
+
+
+@lru_cache(maxsize=4096)
+def _signature_parameters(signature: str) -> tuple[str, ...]:
     """The callee's parameters, read from the signature the node already carries.
 
     Split at top-level commas only: the first version split the whole signature
@@ -452,10 +461,9 @@ def _parameter_names(node: Mapping[str, object]) -> list[str]:
     `Any]] | None` and misaligned every parameter after it — which the parity run
     of 2026-09-12 caught as `dense_hits->Any]] | None`.
     """
-    signature = str(node.get("metadata", {}).get("signature", ""))
     inside = signature.partition("(")[2].rpartition(")")[0]
     names = [part.partition(":")[0].strip() for part in _top_level_parts(inside)]
-    return [name for name in names if name]
+    return tuple(name for name in names if name)
 
 
 def _bound_parameters(node: Mapping[str, object]) -> list[str]:
@@ -731,11 +739,50 @@ def _expression_too_deep(node: ast.AST) -> bool:
     return False
 
 
+def _dotted_text(node: ast.AST) -> str | None:
+    """`a.b.c` read straight off the chain, which is nearly every callee there is."""
+    names: list[str] = []
+    while isinstance(node, ast.Attribute):
+        names.append(node.attr)
+        node = node.value
+    if not isinstance(node, ast.Name) or len(names) >= MAX_EXPRESSION_DEPTH:
+        return None
+    names.append(node.id)
+    return ".".join(reversed(names))
+
+
 def _expression_text(node: ast.AST) -> str:
     """What the source says, or a bounded stand-in when it is too deep to render."""
+    dotted = _dotted_text(node)
+    if dotted is not None:
+        return dotted
     if _expression_too_deep(node):
         return _TOO_DEEP_TEXT
     return ast.unparse(node)
+
+
+# Nodes that can hold no class, call or import: two thirds of a parsed file.
+_CHILDLESS_NODES = frozenset(
+    {
+        ast.Name, ast.Constant, ast.alias,
+        *(
+            leaf
+            for family in (ast.expr_context, ast.boolop, ast.operator, ast.unaryop, ast.cmpop)
+            for leaf in family.__subclasses__()
+        ),
+    }
+)
+
+
+def _inner_nodes(node: ast.AST) -> list[ast.AST]:
+    """`ast.iter_child_nodes` without the children that lead nowhere."""
+    inner: list[ast.AST] = []
+    for name in node._fields:
+        value = getattr(node, name, None)
+        for item in value if isinstance(value, list) else (value,):
+            if isinstance(item, ast.AST) and type(item) not in _CHILDLESS_NODES:
+                inner.append(item)
+    return inner
 
 
 def _call_fallback_reason(func: ast.expr, aliases: Mapping[str, tuple[str, str]]) -> str:
@@ -892,6 +939,7 @@ class _Collector:
         _require_stop_arguments(deadline, cancelled)
         self.deadline = deadline
         self.cancelled = cancelled
+        self.asked_to_stop = 0
         self.nodes: dict[str, dict[str, object]] = {}
         self.occurrences: list[dict[str, object]] = []
         self.assertions: list[dict[str, object]] = []
@@ -925,13 +973,23 @@ class _Collector:
         self.syntax_functions: dict[str, list[tuple[object, str]]] = {}
 
     def check(self, records: object, maximum: int, label: str) -> None:
-        self.check_stop()
+        self.glance_at_stop()
         if len(records) > maximum:  # type: ignore[arg-type]
             raise ValueError(f"code extraction {label} ceiling exceeded")
 
     def check_stop(self) -> None:
         """The stop checks alone: the constructor already validated both arguments."""
         _raise_when_stopped(self.deadline, self.cancelled)
+
+    def glance_at_stop(self) -> None:
+        """`check_stop` for a loop over nodes: one call in 256 looks.
+
+        Those loops ask 7.6 million times for this repository, and 256 nodes take
+        less than a millisecond. A loop over anything larger calls `check_stop`.
+        """
+        if self.asked_to_stop & 255 == 0:
+            self.check_stop()
+        self.asked_to_stop += 1
 
     def add_node(
         self,
@@ -1210,7 +1268,7 @@ class _Collector:
         """
         stack: list[ast.AST] = list(reversed(body))
         while stack:
-            self.check_stop()
+            self.glance_at_stop()
             nested = self._python_definition(ctx, stack.pop(), owner)
             stack.extend(reversed(nested))
 
@@ -1464,20 +1522,34 @@ class _Collector:
             _module_name(source.record.relative_path),
             self.source_modules[source.record.logical_id],
         )
-        aliases = self._import_aliases(ctx, tree)
-        parent = self._parent_map(tree)
-        for node in ast.walk(tree):
-            self.check_stop()
-            if isinstance(node, (ast.ClassDef, ast.Call)):
-                self._python_node_edges(ctx, node, aliases, parent)
+        aliases, sites = self._imports_and_edge_sites(ctx, tree)
+        for node, owner in sites:
+            self.glance_at_stop()
+            self._python_node_edges(ctx, node, aliases, owner)
 
-    def _import_aliases(self, ctx: _PythonFile, tree: ast.Module) -> dict[str, tuple[str, str]]:
+    def _imports_and_edge_sites(
+        self, ctx: _PythonFile, tree: ast.Module
+    ) -> tuple[dict[str, tuple[str, str]], list[tuple[ast.AST, ast.AST | None]]]:
+        """One breadth-first walk, in `ast.walk` order.
+
+        Answers every import alias of the file, and every class and call with the
+        function around it. An import may come after a call that uses it, so the
+        calls are resolved only once the walk is over.
+        """
         aliases: dict[str, tuple[str, str]] = {}
-        for node in ast.walk(tree):
-            self.check_stop()
-            if isinstance(node, (ast.Import, ast.ImportFrom)):
+        sites: list[tuple[ast.AST, ast.AST | None]] = []
+        waiting: deque[tuple[ast.AST, ast.AST | None]] = deque([(tree, None)])
+        while waiting:
+            self.glance_at_stop()
+            node, owner = waiting.popleft()
+            if isinstance(node, (ast.ClassDef, ast.Call)):
+                sites.append((node, owner))
+            elif isinstance(node, (ast.Import, ast.ImportFrom)):
                 self._record_import(ctx, node, aliases)
-        return aliases
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                owner = node
+            waiting.extend([(child, owner) for child in _inner_nodes(node)])
+        return aliases, sites
 
     def _record_import(
         self, ctx: _PythonFile, node: ast.AST, aliases: dict[str, tuple[str, str]]
@@ -1530,25 +1602,17 @@ class _Collector:
             return submodule, ""
         return imported_module, name
 
-    def _parent_map(self, tree: ast.Module) -> dict[int, ast.AST]:
-        parent: dict[int, ast.AST] = {}
-        for candidate in ast.walk(tree):
-            self.check_stop()
-            for child in ast.iter_child_nodes(candidate):
-                parent[id(child)] = candidate
-        return parent
-
     def _python_node_edges(
         self,
         ctx: _PythonFile,
         node: ast.AST,
         aliases: Mapping[str, tuple[str, str]],
-        parent: Mapping[int, ast.AST],
+        owner: ast.AST | None,
     ) -> None:
         if isinstance(node, ast.ClassDef):
             self._inheritance_edges(ctx, node, aliases)
         if isinstance(node, ast.Call) and not self._is_route_decorator(node):
-            self._call_edges(ctx, node, aliases, parent)
+            self._call_edges(ctx, node, aliases, owner)
 
     def _inheritance_edges(
         self, ctx: _PythonFile, node: ast.ClassDef, aliases: Mapping[str, tuple[str, str]]
@@ -1568,9 +1632,8 @@ class _Collector:
         ctx: _PythonFile,
         node: ast.Call,
         aliases: Mapping[str, tuple[str, str]],
-        parent: Mapping[int, ast.AST],
+        owner: ast.AST | None,
     ) -> None:
-        owner = self._enclosing_node(node, parent)
         source_node_id = self.node_ast.get(id(owner), ctx.module_id) if owner else ctx.module_id
         span = ctx.span(node)
         targets = self._resolve_expression(node.func, ctx.module_name, aliases, owner)
@@ -1769,7 +1832,7 @@ class _Collector:
         nodes = self._syntax_nodes(root, self.limits.max_occurrences * 4)
         classes = self._syntax_classes(ctx, nodes)
         for node in nodes:
-            self.check_stop()
+            self.glance_at_stop()
             self._syntax_function(ctx, node, classes)
 
     def _syntax_file(self, source: _CapturedSource) -> _SyntaxFile:
@@ -1783,7 +1846,7 @@ class _Collector:
     def _syntax_classes(self, ctx: _SyntaxFile, nodes: list[object]) -> list[tuple[object, str, str]]:
         classes: list[tuple[object, str, str]] = []
         for node in nodes:
-            self.check_stop()
+            self.glance_at_stop()
             record = self._syntax_class(ctx, node)
             if record is not None:
                 classes.append(record)
@@ -1880,7 +1943,7 @@ class _Collector:
             (_CALL_TYPES, self._syntax_call_edge),
         )
         for node in self._syntax_nodes(root, self.limits.max_occurrences * 4):
-            self.check_stop()
+            self.glance_at_stop()
             _dispatch_syntax_node(ctx, node, functions, handlers)
 
     def _syntax_class_edges(self, ctx: _SyntaxFile, node: object, _functions: object) -> None:
@@ -2135,15 +2198,6 @@ class _Collector:
             for node_id in self.python_scopes.get((module_name, f"{module_name}.{name}", attr), ())
             if self.nodes[node_id]["metadata"].get("owner", "").endswith(name)
         ]
-
-    @staticmethod
-    def _enclosing_node(node: ast.AST, parent: Mapping[int, ast.AST]) -> ast.AST | None:
-        current = parent.get(id(node))
-        while current is not None:
-            if isinstance(current, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                return current
-            current = parent.get(id(current))
-        return None
 
     def _is_route_decorator(self, node: ast.Call) -> bool:
         """A call is a route decorator exactly when a route was minted for it.

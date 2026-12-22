@@ -84,13 +84,13 @@ def _system_symlink(link: Path) -> bool:
     return _root_controlled(parent_info)
 
 
-def _acceptable_ancestor(parent: Path) -> bool:
+def _acceptable_ancestor(parent: str) -> bool:
     """Every ancestor is a real directory, or a system-owned symlink to one."""
-    info = parent.lstat()
+    info = os.lstat(parent)
     if getattr(info, "st_file_attributes", 0) & 0x400:
         return False
     if stat.S_ISLNK(info.st_mode):
-        return _system_symlink(parent) and parent.is_dir()
+        return _system_symlink(Path(parent)) and os.path.isdir(parent)
     return stat.S_ISDIR(info.st_mode)
 
 
@@ -100,19 +100,18 @@ def _require_byte_limit(max_bytes: object) -> None:
 
 
 def _require_safe_ancestors(path: Path, label: str, deadline: float | None) -> None:
-    root = Path(path.anchor)
-    for parent in path.parents:
-        if parent == root:
-            break
+    # Plain strings: a `Path` per ancestor per file cost more than the checks.
+    parent = os.path.dirname(str(path))
+    while parent and parent != path.anchor:
         _check_deadline(deadline, label)
         if not _acceptable_ancestor(parent):
             raise PermissionError(f"{label} parent must be a regular directory")
+        parent = os.path.dirname(parent)
 
 
 def _require_regular_file(path: Path, before: os.stat_result, label: str) -> None:
     if (
-        path.is_symlink()
-        or getattr(before, "st_file_attributes", 0) & 0x400
+        getattr(before, "st_file_attributes", 0) & 0x400
         or not stat.S_ISREG(before.st_mode)
     ):
         raise PermissionError(f"{label} must be a regular non-symlink file")
@@ -167,7 +166,7 @@ def _require_same_file_at_path(
     path: Path, identity: tuple[int, int, int, int], label: str
 ) -> None:
     current = path.lstat()
-    if path.is_symlink():
+    if stat.S_ISLNK(current.st_mode):
         raise PermissionError(f"{label} was replaced during read")
     if identity[:2] != (current.st_dev, current.st_ino):
         raise SourceChangedDuringRead(f"{label} was replaced during read")

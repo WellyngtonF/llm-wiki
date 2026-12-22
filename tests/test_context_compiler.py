@@ -1034,7 +1034,7 @@ def test_build_advisory_passes_logical_path_to_hash_qualified_l1_reader(
     monkeypatch.setattr(build_advisory, "ROOT", tmp_path)
     monkeypatch.setattr(build_advisory, "KNOWLEDGE", notes)
     monkeypatch.setattr(build_advisory, "_find_contradictions", lambda: [])
-    monkeypatch.setattr(build_advisory, "_find_stale_pages", lambda: 0)
+    monkeypatch.setattr(build_advisory, "_find_stale_pages", lambda _pages: 0)
     monkeypatch.setattr(
         build_tiers,
         "get_l1",

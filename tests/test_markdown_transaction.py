@@ -1848,6 +1848,34 @@ def test_a_compressed_image_reads_back_as_what_it_stands_for(tmp_path: Path) -> 
     assert packed.stat().st_size < 500 * len(b"journal line\n") // 10
 
 
+def test_an_image_is_inflated_once_and_a_changed_one_again(tmp_path: Path, monkeypatch) -> None:
+    import lzma
+
+    inflated = []
+    inflate = lzma.decompress
+    monkeypatch.setattr(lzma, "decompress", lambda raw: inflated.append(raw) or inflate(raw))
+    monkeypatch.setattr(markdown_transaction, "_INFLATED", markdown_transaction._InflatedImages())
+    packed = tmp_path / "000000.bin"
+
+    packed.write_bytes(markdown_transaction._compressed_image(b"first"))
+    assert [markdown_transaction._image_bytes(packed) for _ in range(3)] == [b"first"] * 3
+    packed.write_bytes(markdown_transaction._compressed_image(b"other"))
+    assert markdown_transaction._image_bytes(packed) == b"other"
+
+    assert len(inflated) == 2
+
+
+def test_the_images_kept_inflated_stay_under_their_bound(monkeypatch) -> None:
+    images = markdown_transaction._InflatedImages()
+    monkeypatch.setattr(markdown_transaction._InflatedImages, "MOST_BYTES", 1_000)
+
+    for number in range(20):
+        content = bytes([number]) * 300
+        assert images.content_of(markdown_transaction._compressed_image(content)) == content
+        assert images._held <= 1_000
+        assert images._held == sum(len(raw) + len(kept) for raw, kept in images._images.items())
+
+
 def test_the_recorded_hash_is_of_the_plaintext(vault: Path, state_root: Path) -> None:
     """Every verification path checks the hash, so it must not become the hash
     of the compressed form — otherwise nothing that reads an image agrees."""

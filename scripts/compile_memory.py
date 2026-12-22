@@ -5295,18 +5295,26 @@ def _readable_daily(path: Path) -> bytes | None:
         return None
 
 
-def _repair_compile_mirror(coordinator: MarkdownCoordinator) -> None:
+def _repair_compile_mirror(
+    coordinator: MarkdownCoordinator, known: Mapping[str, str | None] | None = None
+) -> None:
     """Make the diagnostic mirror agree with the receipts, every pass.
 
     A vault that already carries the wrong digest would keep reporting a phantom
     backlog for ever, because the day is compiled and no compile will ever
     revisit it. Nothing here decides anything: the receipts already did, and
-    this only writes down what they say.
+    this only writes down what they say. `known` holds what the selection of the
+    same pass already read, by logical path; only the other days are read here.
     """
     compiled = _receipt_predicate(coordinator)
+    known = known or {}
     corrected = {}
     for path in _canonical_dailies():
-        whole = _whole_daily_digest(path.relative_to(ROOT).as_posix(), compiled)
+        logical_path = path.relative_to(ROOT).as_posix()
+        if logical_path in known:
+            whole = known[logical_path]
+        else:
+            whole = _whole_daily_digest(logical_path, compiled)
         if whole is not None:
             corrected[path.name] = whole
     if corrected:
@@ -5324,14 +5332,17 @@ def select_dailies(
     state: dict,
     *,
     coordinator: MarkdownCoordinator,
+    known: dict[str, str | None] | None = None,
 ) -> list[Path]:
+    """The days to compile. `known` receives what the receipts say of each day read."""
     if args.file:
         return _explicit_daily(Path(args.file).resolve(), coordinator)
     compiled_hashes = _compiled_hashes(state)
+    known = {} if known is None else known
     return [
         path
         for path in _canonical_dailies()
-        if not _daily_already_compiled(path, compiled_hashes, coordinator)
+        if not _daily_already_compiled(path, compiled_hashes, coordinator, known)
     ]
 
 
@@ -5366,13 +5377,19 @@ def _compiled_hashes(state: dict) -> dict:
 
 
 def _daily_already_compiled(
-    path: Path, compiled_hashes: dict, coordinator: MarkdownCoordinator
+    path: Path,
+    compiled_hashes: dict,
+    coordinator: MarkdownCoordinator,
+    known: dict[str, str | None],
 ) -> bool:
     content = read_stable_bytes(path, MAX_SOURCE_BYTES, label="daily source")
+    digest = sha256_bytes(content)
     logical_path = path.relative_to(ROOT).as_posix()
     if daily_is_compiled(logical_path, content, _receipt_predicate(coordinator)):
+        known[logical_path] = digest
         return True
-    return _unchanged_since_last_compile(path, compiled_hashes, sha256_bytes(content))
+    known[logical_path] = None
+    return _unchanged_since_last_compile(path, compiled_hashes, digest)
 
 
 def _unchanged_since_last_compile(
@@ -5715,8 +5732,9 @@ def _run(
     state = load_state()
     coordinator = active_or_legacy_coordinator(ROOT, STATE_ROOT)
     with coordinator.committed_ledger() as ledger:
-        dailies = select_dailies(args, state, coordinator=ledger)
-        _repair_compile_mirror(ledger)
+        known: dict[str, str | None] = {}
+        dailies = select_dailies(args, state, coordinator=ledger, known=known)
+        _repair_compile_mirror(ledger, known)
     _require_compile_active(deadline, cancelled)
     if not dailies:
         print("compile_memory: no changed daily logs; nothing to do.")

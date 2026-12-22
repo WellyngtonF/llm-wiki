@@ -541,7 +541,7 @@ def test_short_advisory_refresh_includes_page_and_stale_counts(tmp_path, monkeyp
     for index in range(4):
         (notes / f"page-{index}.md").write_text("---\ntype: concept\n---\n", encoding="utf-8")
     monkeypatch.setattr(build_advisory, "KNOWLEDGE", notes)
-    monkeypatch.setattr(build_advisory, "_find_stale_pages", lambda: 2)
+    monkeypatch.setattr(build_advisory, "_find_stale_pages", lambda _pages: 2)
 
     refresh = build_advisory.build_advisory_refresh()
 
