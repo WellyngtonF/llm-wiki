@@ -698,3 +698,73 @@ def test_lint_candidate_location_and_project_claim_page_selection(
     selected = lint_memory._project_claim_pages(tmp_path / "knowledge/projects")
     assert [item.name for item in selected] == ["context.md"]
     assert len(lint_memory.check_claim_schemas(selected)) == 1
+
+
+def _page_citing(pipeline_root: Path, day: str, name: str) -> Path:
+    """One day log and one page whose single claim cites it."""
+    from claims import ClaimPipeline
+    from evidence_resolver import EvidenceResolver
+
+    source = source_bytes().replace(b"2026-01-02", day.encode())
+    (pipeline_root / f"knowledge/daily/{day}.md").write_bytes(source)
+    raw = json.loads(json.dumps(raw_claim(source)).replace("2026-01-02", day))
+    pipeline = ClaimPipeline(EvidenceResolver(pipeline_root))
+    block = pipeline.split_blocks(source)[0]
+    claim = pipeline.normalize(pipeline.verify_literal(pipeline.extract(block, raw)[0]))
+    page = pipeline_root / f"knowledge/notes/{name}.md"
+    page.parent.mkdir(parents=True, exist_ok=True)
+    page.write_bytes(ledger_page(claim.record))
+    return page
+
+
+def _indexed_pages(index) -> list[str]:
+    with sqlite3.connect(index.path) as database:
+        return [row[0] for row in database.execute("SELECT page FROM claim ORDER BY page")]
+
+
+def test_a_rebuild_resolves_evidence_day_by_day_and_reparses_only_changed_pages(
+    pipeline, tmp_path: Path, monkeypatch
+) -> None:
+    import claims
+
+    days = ["2026-01-03", "2026-01-04", "2026-01-03", "2026-01-04"]
+    pages = [_page_citing(tmp_path, day, f"page-{slot}") for slot, day in enumerate(days)]
+    index = claims.ClaimIndex(tmp_path / "state", vault=tmp_path)
+    asked: list[str] = []
+    parsed: list[bytes] = []
+    resolve, parse = index.resolver.resolve, claims.parse_claim_ledger
+    monkeypatch.setattr(
+        index.resolver, "resolve", lambda ref: (asked.append(str(ref)[6:16]), resolve(ref))[1]
+    )
+    monkeypatch.setattr(
+        claims, "parse_claim_ledger", lambda content: (parsed.append(content), parse(content))[1]
+    )
+
+    index.rebuild(lambda: pages)
+    assert asked == sorted(days)
+    assert len(parsed) == 4
+    first = _indexed_pages(index)
+    assert first == [f"knowledge/notes/page-{slot}.md" for slot in range(4)]
+
+    index.rebuild(lambda: pages)
+    assert len(parsed) == 4
+    assert _indexed_pages(index) == first
+
+    pages[1].write_bytes(pages[1].read_bytes().replace(b"# Service", b"# Services", 1))
+    index.rebuild(lambda: pages)
+    assert len(parsed) == 5
+
+
+def test_a_rebuild_sees_a_day_that_changed_since_the_last_one(pipeline, tmp_path: Path) -> None:
+    from claims import ClaimIndex
+
+    page = _page_citing(tmp_path, "2026-01-03", "page")
+    index = ClaimIndex(tmp_path / "state", vault=tmp_path)
+    index.rebuild(lambda: [page])
+    assert _indexed_pages(index) == ["knowledge/notes/page.md"]
+
+    day = tmp_path / "knowledge/daily/2026-01-03.md"
+    day.write_bytes(day.read_bytes().replace("Café".encode(), "Cafe\u0301".encode()))
+    index.rebuild(lambda: [page])
+    assert _indexed_pages(index) == []
+    assert index.diagnostics()[0]["code"] == "evidence_unresolved"

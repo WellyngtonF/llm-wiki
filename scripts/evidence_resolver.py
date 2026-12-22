@@ -1404,6 +1404,11 @@ class EvidenceResolver:
         self.daily_root = self.vault / "knowledge" / "daily"
         self.archive_root = self.daily_root / "archive"
 
+    def start_over(self) -> None:
+        """Forget what a snapshot read; the next pass answers for the vault as it is then."""
+        self._days.clear()
+        self._months.clear()
+
     def resolve(self, reference: EvidenceRef | str) -> ResolvedEvidence:
         ref = EvidenceRef.parse(reference) if isinstance(reference, str) else reference
         if not isinstance(ref, EvidenceRef):

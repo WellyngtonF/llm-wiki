@@ -18,11 +18,11 @@ MAX_IDENTITY_KEY_CHARS = 4096
 
 
 def valid_graph_text(value: object, maximum: int) -> bool:
-    return (
-        isinstance(value, str)
-        and bool(value)
-        and len(value) <= maximum
-        and "\x00" not in value
+    if not isinstance(value, str) or not 0 < len(value) <= maximum:
+        return False
+    # Printable text holds none of the three, and one scan says so.
+    return value.isprintable() or (
+        "\x00" not in value
         and "\r" not in value
         and "\n" not in value
     )

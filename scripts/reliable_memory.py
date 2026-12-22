@@ -128,11 +128,16 @@ class RuntimeFileIdentity:
     mtime_ns: int
 
 
+def _composed(text: str) -> str:
+    """NFC, which plain ASCII already is."""
+    return text if text.isascii() else unicodedata.normalize("NFC", text)
+
+
 def _canonical_key(key: object, seen: dict[str, object]) -> str:
     """One NFC-normalized object key, refusing a collision the encoding hides."""
     if not isinstance(key, str):
         raise TypeError("canonical JSON object keys must be strings")
-    normalized = unicodedata.normalize("NFC", key)
+    normalized = _composed(key)
     if normalized in seen:
         raise ValueError(f"normalized object-key collision: {normalized!r}")
     return normalized
@@ -157,7 +162,7 @@ def _canonical_atom(value: object) -> object:
     if isinstance(value, (int, float)):
         return _canonical_number(value)
     if isinstance(value, str):
-        return unicodedata.normalize("NFC", value)
+        return _composed(value)
     raise TypeError(f"canonical JSON does not permit {type(value).__name__} values")
 
 
@@ -171,6 +176,8 @@ def _canonical_scalar(value: object) -> object:
 
 
 def _canonical_value(value: object) -> object:
+    if isinstance(value, str):
+        return _composed(value)
     if isinstance(value, list):
         return [_canonical_value(item) for item in value]
     if isinstance(value, dict):
@@ -178,16 +185,14 @@ def _canonical_value(value: object) -> object:
     return _canonical_scalar(value)
 
 
+_CANONICAL_JSON = json.JSONEncoder(
+    ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False
+)
+
+
 def canonical_json_bytes(value: object) -> bytes:
     """Encode the restricted JSON domain deterministically as UTF-8."""
-    normalized = _canonical_value(value)
-    return json.dumps(
-        normalized,
-        ensure_ascii=False,
-        sort_keys=True,
-        separators=(",", ":"),
-        allow_nan=False,
-    ).encode("utf-8")
+    return _CANONICAL_JSON.encode(_canonical_value(value)).encode("utf-8")
 
 
 def sha256_bytes(value: bytes) -> str:

@@ -949,6 +949,23 @@ def _require_active_bound(rows: Sequence[object]) -> None:
         )
 
 
+def _claim_row(relative: str, record: Mapping[str, object]) -> tuple[object, ...]:
+    return (
+        record["id"],
+        record["fingerprint"],
+        record["subject"],
+        record["relation"],
+        record["lifecycle"],
+        relative,
+        canonical_json_bytes(record),
+    )
+
+
+def _cited(record: Mapping[str, object]) -> str:
+    evidence = record.get("evidence")
+    return str(evidence.get("reference")) if isinstance(evidence, Mapping) else ""
+
+
 class ClaimIndex:
     """A local owner-only SQLite projection; Markdown ledgers remain canonical."""
 
@@ -957,7 +974,10 @@ class ClaimIndex:
         self.vault = _resolved_vault(vault, self.state_root).resolve(strict=True)
         self.path = self.state_root / "cache" / "claims.sqlite3"
         self.lock_path = self.state_root / "cache" / "claims.rebuild.lock"
-        self.resolver = EvidenceResolver(self.vault, state_root=self.state_root)
+        self.resolver = EvidenceResolver(
+            self.vault, state_root=self.state_root, snapshot=True
+        )
+        self._parsed: dict[str, tuple[str, Mapping[str, object] | None]] = {}
 
     def _connect(self) -> sqlite3.Connection:
         connection = open_operational_db(self.path, busy_ms=5000)
@@ -1083,54 +1103,59 @@ class ClaimIndex:
         deadline: float = float("inf"),
         cancelled: Callable[[], bool] | None = None,
     ) -> None:
-        rows: list[tuple[object, ...]] = []
-        diagnostics: list[tuple[str, str, str]] = []
+        records: list[tuple[str, Mapping[str, object]]] = []
         seen_pages: set[str] = set()
+        parsed: dict[str, tuple[str, Mapping[str, object] | None]] = {}
         for page in pages:
             _require_rebuild_active(deadline, cancelled)
-            self._collect_page(Path(page), seen_pages, rows, diagnostics)
+            records += self._page_records(Path(page), seen_pages, parsed)
+        self._parsed = parsed
+        codes = self._evidence_codes(records, deadline, cancelled)
+        rows: list[tuple[object, ...]] = []
+        diagnostics: list[tuple[str, str, str]] = []
+        for (relative, record), code in zip(records, codes):
+            if code is None:
+                rows.append(_claim_row(relative, record))
+            else:
+                diagnostics.append((relative, str(record["id"]), code))
         _require_rebuild_active(deadline, cancelled)
         self._write_index(rows, diagnostics)
 
-    def _collect_page(
+    def _page_records(
         self,
         page: Path,
         seen_pages: set[str],
-        rows: list[tuple[object, ...]],
-        diagnostics: list[tuple[str, str, str]],
-    ) -> None:
+        parsed: dict[str, tuple[str, Mapping[str, object] | None]],
+    ) -> list[tuple[str, Mapping[str, object]]]:
+        """The page's claims; a page unchanged since the last rebuild is not parsed again."""
         relative, content = self._page_bytes(page)
         if relative in seen_pages:
             raise ValueError("claim index page list contains duplicates")
         seen_pages.add(relative)
-        ledger = parse_claim_ledger(content)
-        if ledger is None:
-            return
-        for record in ledger["claims"]:
-            self._collect_record(relative, record, rows, diagnostics)
+        digest = sha256_bytes(content)
+        known = self._parsed.get(relative)
+        ledger = known[1] if known and known[0] == digest else parse_claim_ledger(content)
+        parsed[relative] = (digest, ledger)
+        return [] if ledger is None else [(relative, record) for record in ledger["claims"]]
 
-    def _collect_record(
+    def _evidence_codes(
         self,
-        relative: str,
-        record: Mapping[str, object],
-        rows: list[tuple[object, ...]],
-        diagnostics: list[tuple[str, str, str]],
-    ) -> None:
-        code = self._evidence_diagnostic(record)
-        if code is not None:
-            diagnostics.append((relative, str(record["id"]), code))
-            return
-        rows.append(
-            (
-                record["id"],
-                record["fingerprint"],
-                record["subject"],
-                record["relation"],
-                record["lifecycle"],
-                relative,
-                canonical_json_bytes(record),
-            )
-        )
+        records: Sequence[tuple[str, Mapping[str, object]]],
+        deadline: float,
+        cancelled: Callable[[], bool] | None,
+    ) -> list[str | None]:
+        """One code per claim, resolved day by day.
+
+        The resolver keeps the slices of a few days only, and a page cites days
+        in no order: asked page by page, the first rebuild of a process indexed
+        the same days again and again, 44 s of CPU instead of 5 (2026-12-22).
+        """
+        codes: list[str | None] = [None] * len(records)
+        self.resolver.start_over()
+        for slot in sorted(range(len(records)), key=lambda slot: _cited(records[slot][1])):
+            _require_rebuild_active(deadline, cancelled)
+            codes[slot] = self._evidence_diagnostic(records[slot][1])
+        return codes
 
     def _evidence_diagnostic(self, record: Mapping[str, object]) -> str | None:
         """None means the record is indexable; a code says why it is not."""

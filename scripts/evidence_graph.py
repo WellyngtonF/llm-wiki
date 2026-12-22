@@ -242,7 +242,7 @@ _INDEX_COLUMNS = {
     ),
 }
 
-_SCHEMA = """
+_TABLES = """
 CREATE TABLE source (
   source_id TEXT PRIMARY KEY,
   relative_path TEXT NOT NULL UNIQUE,
@@ -309,6 +309,9 @@ CREATE TABLE dependency (
   kind TEXT NOT NULL,
   source_id TEXT REFERENCES source(source_id)
 ) WITHOUT ROWID;
+"""
+
+_INDEXES = """
 CREATE INDEX node_kind ON node(kind, identity_key, node_id);
 CREATE INDEX occurrence_source_span ON occurrence(source_id, byte_start, byte_end, occurrence_id);
 CREATE INDEX assertion_traversal ON assertion(source_node_id, edge_type, target_node_id, assertion_id);
@@ -336,7 +339,7 @@ def _expected_schema_signature(schema: GraphSchema) -> tuple[tuple[object, ...],
     del schema
     database = sqlite3.connect(":memory:")
     try:
-        database.executescript(_SCHEMA)
+        database.executescript(_TABLES + _INDEXES)
         return _schema_signature(database)
     finally:
         database.close()
@@ -500,6 +503,9 @@ def _hash_bytes_stopped(
     cancelled: Callable[[], bool] | None,
     monotonic: Callable[[], float],
 ) -> str:
+    if len(content) <= IO_CHUNK_BYTES:
+        _check_build_stop(deadline, cancelled, monotonic)
+        return hashlib.sha256(content).hexdigest()
     digest = hashlib.sha256()
     for offset in range(0, len(content), IO_CHUNK_BYTES):
         _check_build_stop(deadline, cancelled, monotonic)
@@ -527,11 +533,25 @@ def _ordered_stopped(
     return sorted(values, key=lambda record: str(record.get(key, "")))
 
 
+# Enough for the pages one code index touches while it is written.
+_WRITE_CACHE_KIB = 64 * 1024
+
+
+def _expect_full_scan(database: sqlite3.Connection) -> None:
+    """Map the file instead of copying it page by page, for a pass over all of it.
+
+    A fifth less CPU to validate a 242 MB generation or export its symbols
+    (2026-12-22). A search touches few pages and gains nothing.
+    """
+    database.execute(f"PRAGMA mmap_size={MAX_DATABASE_BYTES}")
+
+
 def _configure_write(database: sqlite3.Connection) -> None:
     mode = database.execute("PRAGMA journal_mode=DELETE").fetchone()[0]
     if str(mode).casefold() != "delete":
         raise sqlite3.OperationalError("Evidence Graph requires rollback-journal DELETE mode")
     database.execute("PRAGMA synchronous=FULL")
+    database.execute(f"PRAGMA cache_size=-{_WRITE_CACHE_KIB}")
     # Checked once over the finished tables, by `_has_dangling_reference`.
     database.execute("PRAGMA foreign_keys=OFF")
     database.execute("PRAGMA trusted_schema=OFF")
@@ -981,7 +1001,7 @@ def _write_generation_tables(
     normalized: dict[str, list[tuple]],
 ) -> None:
     del schema
-    database.executescript("BEGIN IMMEDIATE;\n" + _SCHEMA)
+    database.executescript("BEGIN IMMEDIATE;\n" + _TABLES)
     database.executemany(
         "INSERT INTO source VALUES (?, ?, ?, ?, ?, ?, ?, ?)", normalized["sources"]
     )
@@ -1001,6 +1021,10 @@ def _write_generation_tables(
     database.executemany(
         "INSERT INTO dependency VALUES (?, ?, ?, ?, ?)", normalized["dependencies"]
     )
+    # An index made over finished rows is sorted once instead of kept in order
+    # through every insert.
+    for statement in filter(None, map(str.strip, _INDEXES.split(";"))):
+        database.execute(statement)
     database.execute("PRAGMA user_version=2")
     if _has_dangling_reference(database):
         raise ValueError("Evidence Graph records violate referential integrity")
@@ -1716,6 +1740,7 @@ def validate_generation_database(
         database.row_factory = sqlite3.Row
         database.execute("PRAGMA query_only=ON")
         database.execute("PRAGMA trusted_schema=OFF")
+        _expect_full_scan(database)
         _validate_connection(
             database,
             schema=schema,
@@ -2072,6 +2097,7 @@ def _validated_graph_database(
         database.row_factory = sqlite3.Row
         database.execute("PRAGMA query_only=ON")
         database.execute("PRAGMA trusted_schema=OFF")
+        _expect_full_scan(database)
         _validate_connection_once(
             database,
             manifest,
@@ -3788,6 +3814,10 @@ ORDER BY found.depth, found.assertion_ids LIMIT ?
             "total": total,
             "truncated": truncated,
         }
+
+    def expect_full_scan(self) -> None:
+        """Say that what follows reads most of the generation, as an export does."""
+        _expect_full_scan(self._database)
 
     def symbol_page(
         self,

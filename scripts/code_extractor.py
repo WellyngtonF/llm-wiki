@@ -250,8 +250,11 @@ def _bounded_values(
     return tuple(retained)
 
 
+_IDENTITY_JSON = json.JSONEncoder(ensure_ascii=True, separators=(",", ":"), sort_keys=True)
+
+
 def _identifier(prefix: str, *parts: object) -> str:
-    payload = json.dumps(parts, ensure_ascii=True, separators=(",", ":"), sort_keys=True)
+    payload = _IDENTITY_JSON.encode(parts)
     return f"code:{prefix}:{hashlib.sha256(payload.encode()).hexdigest()[:32]}"
 
 
@@ -446,6 +449,11 @@ def _top_level_parts(text: str) -> list[str]:
 
 
 def _parameter_names(node: Mapping[str, object]) -> list[str]:
+    return list(_signature_parameters(str(node.get("metadata", {}).get("signature", ""))))
+
+
+@lru_cache(maxsize=4096)
+def _signature_parameters(signature: str) -> tuple[str, ...]:
     """The callee's parameters, read from the signature the node already carries.
 
     Split at top-level commas only: the first version split the whole signature
@@ -453,10 +461,9 @@ def _parameter_names(node: Mapping[str, object]) -> list[str]:
     `Any]] | None` and misaligned every parameter after it — which the parity run
     of 2026-09-12 caught as `dense_hits->Any]] | None`.
     """
-    signature = str(node.get("metadata", {}).get("signature", ""))
     inside = signature.partition("(")[2].rpartition(")")[0]
     names = [part.partition(":")[0].strip() for part in _top_level_parts(inside)]
-    return [name for name in names if name]
+    return tuple(name for name in names if name)
 
 
 def _bound_parameters(node: Mapping[str, object]) -> list[str]:
@@ -732,11 +739,50 @@ def _expression_too_deep(node: ast.AST) -> bool:
     return False
 
 
+def _dotted_text(node: ast.AST) -> str | None:
+    """`a.b.c` read straight off the chain, which is nearly every callee there is."""
+    names: list[str] = []
+    while isinstance(node, ast.Attribute):
+        names.append(node.attr)
+        node = node.value
+    if not isinstance(node, ast.Name) or len(names) >= MAX_EXPRESSION_DEPTH:
+        return None
+    names.append(node.id)
+    return ".".join(reversed(names))
+
+
 def _expression_text(node: ast.AST) -> str:
     """What the source says, or a bounded stand-in when it is too deep to render."""
+    dotted = _dotted_text(node)
+    if dotted is not None:
+        return dotted
     if _expression_too_deep(node):
         return _TOO_DEEP_TEXT
     return ast.unparse(node)
+
+
+# Nodes that can hold no class, call or import: two thirds of a parsed file.
+_CHILDLESS_NODES = frozenset(
+    {
+        ast.Name, ast.Constant, ast.alias,
+        *(
+            leaf
+            for family in (ast.expr_context, ast.boolop, ast.operator, ast.unaryop, ast.cmpop)
+            for leaf in family.__subclasses__()
+        ),
+    }
+)
+
+
+def _inner_nodes(node: ast.AST) -> list[ast.AST]:
+    """`ast.iter_child_nodes` without the children that lead nowhere."""
+    inner: list[ast.AST] = []
+    for name in node._fields:
+        value = getattr(node, name, None)
+        for item in value if isinstance(value, list) else (value,):
+            if isinstance(item, ast.AST) and type(item) not in _CHILDLESS_NODES:
+                inner.append(item)
+    return inner
 
 
 def _call_fallback_reason(func: ast.expr, aliases: Mapping[str, tuple[str, str]]) -> str:
@@ -1491,9 +1537,7 @@ class _Collector:
                 self._record_import(ctx, node, aliases)
             elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 owner = node
-            for child in ast.iter_child_nodes(node):
-                if child._fields:
-                    waiting.append((child, owner))
+            waiting.extend([(child, owner) for child in _inner_nodes(node)])
         return aliases, sites
 
     def _record_import(
