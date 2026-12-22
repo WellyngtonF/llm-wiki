@@ -605,9 +605,14 @@ def _capture_intent_reference(
     return intent_id, intent_path, intent_sha256
 
 
-def _decode_capture_intent(data: bytes) -> dict[str, object]:
+def _decode_capture_intent(stored: bytes) -> dict[str, object]:
+    import capture_intent_file
     from reliable_memory import canonical_json_bytes, validate_schema
 
+    try:
+        data = capture_intent_file.readable(stored)
+    except ValueError as exc:
+        raise RuntimeError(str(exc)) from exc
     try:
         record = json.loads(data.decode("utf-8", errors="strict"))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:

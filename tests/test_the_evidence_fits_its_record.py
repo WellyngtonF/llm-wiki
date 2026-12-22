@@ -13,6 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 from tests.adopted_capture_vault import (  # noqa: E402
     adopted_capture_vault,
     host_transcript,
+    intent_records,
     published_intents,
 )
 
@@ -66,7 +67,7 @@ def test_the_stored_record_of_a_cut_session_says_it_was_cut(monkeypatch, tmp_pat
 
     state_root, _transcript = _publish(monkeypatch, tmp_path, 3 * 1024 * 1024)
 
-    record = json.loads(published_intents(state_root)[0].read_text(encoding="utf-8"))
+    record = intent_records(state_root)[0]
     rendered = render_transcript(evidence_text(record["evidence"]))
     assert "bytes of this transcript were not captured" in rendered
     assert ("**assistant:** turn 0" in rendered, '{"type"' in rendered) == (True, False)

@@ -48,9 +48,9 @@ def published_intents(state_root: Path) -> list[Path]:
 
 
 def intent_records(state_root: Path) -> list[dict]:
-    return [
-        json.loads(path.read_text(encoding="utf-8")) for path in published_intents(state_root)
-    ]
+    from capture_intent_file import readable
+
+    return [json.loads(readable(path.read_bytes())) for path in published_intents(state_root)]
 
 
 def intent_summaries(state_root: Path) -> list[tuple]:
