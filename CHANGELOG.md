@@ -99,6 +99,14 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- **A busy machine no longer leaves the vault's write gate held by a dead hook.** A tool or
+  prompt breadcrumb counted its 3 s from the start of its append, so a slow hook could begin
+  a write just before its host cancelled it. The gate then stayed held for up to 30 s, and
+  the hooks behind it gave up. The breadcrumb now counts from the start of the hook. In a lab
+  run with seven slow hooks at once, the host killed 6 of 68 hooks instead of 54 of 59, and
+  28 breadcrumbs were written instead of 7. A checkpoint that only waited for the gate is now
+  logged as contention, because it stays pending and the next hook writes it.
+
 - **A second route for one path makes its clients ambiguous on the next refresh too.** A
   file whose HTTP call had resolved to the only route was not read again, so a refreshed
   code index and a fresh one disagreed. The next pass rebuilds each code index once.
