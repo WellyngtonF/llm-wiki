@@ -324,8 +324,8 @@ def _read_marks(vault: Path, state: dict | None) -> ReadMarks:
     return ReadMarks(vault, [(day, _marks_of(entry)) for day, entry in days])
 
 
-# A batch whose reply cannot be read this many times is recorded as failed and
-# no longer paid for. See `docs/research/2026-09-14-a-day-that-failed-is-tried-again.md`.
+# A batch whose reply cannot be read, or is refused by the DLP boundary, this many
+# times is recorded as failed and no longer paid for. See `docs/research/2026-09-14-a-day-that-failed-is-tried-again.md`.
 MAX_BATCH_ATTEMPTS = 3
 PROGRESS_KEY = "consolidation_progress"
 # The last line of a batch's block names the batch, so a run whose checkpoint was not
@@ -335,8 +335,40 @@ BATCH_MARKER = "<!-- llm-wiki-episode-batch:{key} -->"
 _BATCH_MARKER_RE = re.compile(r"<!-- llm-wiki-episode-batch:([0-9a-f]{64}) -->")
 
 
+# One prompt without an answer may be the prompt's own trouble. Two in a row, across
+# days too, are the provider's, and every other prompt would meet it.
+MAX_SILENT_IN_A_ROW = 2
+
+
 class ConsolidationUnavailable(RuntimeError):
     """The provider returned nothing: this day, and every other, stays pending."""
+
+
+class AnswerBlocked(ValueError):
+    """The provider answered, and the DLP boundary refused the answer."""
+
+
+@dataclass
+class ProviderWatch:
+    """What a run learned about the provider, over all its days."""
+
+    answered: int = 0
+    silent: int = 0
+    silent_in_a_row: int = 0
+
+    def heard(self) -> None:
+        self.answered += 1
+        self.silent_in_a_row = 0
+
+    def silence(self) -> None:
+        """Note a prompt nobody answered; raises when the provider is the reason."""
+        self.silent += 1
+        self.silent_in_a_row += 1
+        if self.silent_in_a_row >= MAX_SILENT_IN_A_ROW:
+            raise ConsolidationUnavailable("consolidation provider returned nothing")
+
+    def answered_nothing(self) -> bool:
+        return self.silent > 0 and self.answered == 0
 
 
 @dataclass
@@ -449,12 +481,29 @@ CONSOLIDATION_PROVIDER_CEILING_S = 600
 
 
 def _call_provider(prompt: str) -> str | None:
-    from llm_client import call_ceiling, call_llm
+    from llm_client import answer_was_blocked, call_ceiling, call_llm_outcome
 
     with call_ceiling(CONSOLIDATION_PROVIDER_CEILING_S):
-        return call_llm(
+        result = call_llm_outcome(
             prompt, CONSOLIDATION_SYSTEM_PROMPT, max_tokens=CONSOLIDATION_MAX_TOKENS
         )
+    if answer_was_blocked(result):
+        raise AnswerBlocked("the answer holds something that looks like a secret")
+    return None if result is None else result.text
+
+
+def _asked_again_when_blocked(call, prompt: str, deadline: float | None) -> str | None:
+    """The answer; a blocked one is asked for once more, in the time that is left.
+
+    The model writes another text each time. On one real batch the setting name
+    that looked like a secret was in 10 answers of 23.
+    """
+    try:
+        return call(prompt)
+    except AnswerBlocked:
+        if _out_of_time(deadline):
+            raise
+        return call(prompt)
 
 
 def _write_block(day: str, lessons: list[Lesson], moment: datetime, key: str) -> Path:
@@ -469,12 +518,9 @@ def _write_block(day: str, lessons: list[Lesson], moment: datetime, key: str) ->
 
 
 def _consolidate_batch(
-    day: str, batch: list[Piece], call, moment: datetime, key: str
+    day: str, batch: list[Piece], reply: str, moment: datetime, key: str
 ) -> tuple[int, str | None]:
-    """(durable items written, path) for one prompt's worth of records."""
-    reply = call(build_prompt(day, batch))
-    if not reply:
-        raise ConsolidationUnavailable("consolidation provider returned nothing")
+    """(durable items written, path) for the answer to one prompt's worth of records."""
     lessons = grounded_lessons(reply, [piece.path for piece in batch])
     if not lessons:
         return 0, None
@@ -508,11 +554,13 @@ def consolidate_day(
     state: dict | None = None,
     moment: datetime | None = None,
     deadline: float | None = None,
+    watch: ProviderWatch | None = None,
 ) -> dict[str, object]:
     """Consolidate one day of session records; returns what happened and why.
 
     Finished batches are checkpointed, so a day that stops part-way — out of time,
-    or a reply that could not be read — resumes where it stopped on the next run.
+    a reply that could not be read, a prompt nobody answered — resumes where it
+    stopped on the next run. `watch` is shared by the days of one run.
     """
     skipped = _skip_reason(vault, day, state)
     if skipped is not None:
@@ -525,7 +573,9 @@ def consolidate_day(
     keys = [_batch_key(vault, day, batch) for batch in batches]
     progress = _day_progress(state, day)
     logged = _batches_to_find(vault, day, keys, progress)
-    run = _BatchRun(day, call, moment or datetime.now(), progress, plan, keys, deadline, logged)
+    when = moment or datetime.now()
+    watch = watch or ProviderWatch()
+    run = _BatchRun(day, call, when, progress, plan, keys, deadline, logged, watch)
     run.all()
     if not set(keys) <= progress.done:
         return _day_outcome("partial", progress, len(batches))
@@ -559,6 +609,7 @@ class _BatchRun:
     keys: list[str]
     deadline: float | None
     logged: frozenset[str] = frozenset()
+    watch: ProviderWatch = field(default_factory=ProviderWatch)
     attempted: int = 0
 
     def spent(self) -> bool:
@@ -587,14 +638,34 @@ class _BatchRun:
             self.save()
             return
         try:
-            count, path = _consolidate_batch(
-                self.day, batch, self.call, self.when + timedelta(seconds=index), key
-            )
+            reply = self.reply(batch)
+            if not reply:
+                return
+            moment = self.when + timedelta(seconds=index)
+            count, path = _consolidate_batch(self.day, batch, reply, moment, key)
         except ValueError:
             self.progress.failed_once(key)
         else:
             self.progress.finished(key, count, path)
         self.save()
+
+    def reply(self, batch: list[Piece]) -> str | None:
+        """The answer, or None: this batch waits for the next run, uncounted.
+
+        Silence is not counted against a batch, or a provider that is down for three
+        nights would make the day's text be given up.
+        """
+        prompt = build_prompt(self.day, batch)
+        try:
+            reply = _asked_again_when_blocked(self.call, prompt, self.deadline)
+        except AnswerBlocked:
+            self.watch.heard()
+            raise
+        if reply:
+            self.watch.heard()
+        else:
+            self.watch.silence()
+        return reply
 
 
 def _out_of_time(deadline: float | None) -> bool:
@@ -703,14 +774,18 @@ def _safe_state() -> dict:
         return {}
 
 
-def _consolidate_reported(vault: Path, day: str, deadline: float | None = None) -> bool:
+def _consolidate_reported(
+    vault: Path, day: str, deadline: float | None, watch: ProviderWatch
+) -> bool:
     """One day, with its outcome printed; False when the run should stop.
 
-    A failure ends that day, not the run — except a provider that returned nothing,
-    which every other day would meet too.
+    A failure ends that day, not the run — except a provider that returns nothing
+    again and again, which every other day would meet too.
     """
     try:
-        outcome = consolidate_day(vault, day, state=_safe_state(), deadline=deadline)
+        outcome = consolidate_day(
+            vault, day, state=_safe_state(), deadline=deadline, watch=watch
+        )
     except ConsolidationUnavailable as error:
         print(f"episode consolidation stopped: {error}", file=sys.stderr)
         return False
@@ -743,15 +818,16 @@ def _selected_days(args: argparse.Namespace) -> list[str]:
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     deadline = _budget_deadline(args.budget_seconds)
+    watch = ProviderWatch()
     for day in _selected_days(args):
         if _out_of_time(deadline):
             break
-        if not _consolidate_reported(args.vault, day, deadline):
-            # The provider returned nothing: the step did not do its work, and a
-            # zero exit hid that from the nightly log.
-            # Research: docs/research/2026-09-17-a-step-no-provider-answered-is-not-green.md
+        if not _consolidate_reported(args.vault, day, deadline, watch):
             return 1
-    return 0
+    # Nobody answered anything: the step did not do its work, and a zero exit hid
+    # that from the nightly log.
+    # Research: docs/research/2026-09-17-a-step-no-provider-answered-is-not-green.md
+    return 1 if watch.answered_nothing() else 0
 
 
 if __name__ == "__main__":

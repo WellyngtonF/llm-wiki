@@ -65,8 +65,9 @@ def test_a_provider_that_returns_nothing_leaves_the_day_pending(tmp_path, monkey
     vault = _vault(tmp_path, 1)
     monkeypatch.setattr(consolidation, "_save_progress", lambda *a: pytest.fail("nothing finished"))
 
-    with pytest.raises(consolidation.ConsolidationUnavailable):
-        consolidation.consolidate_day(vault, DAY, call=lambda _p: None, state={})
+    outcome = consolidation.consolidate_day(vault, DAY, call=lambda _p: None, state={})
+
+    assert outcome["status"] == "partial"
 
 
 def test_today_is_never_pending(tmp_path):

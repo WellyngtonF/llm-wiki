@@ -15,6 +15,8 @@ A record was also read again when nothing in it was new. A session that lasts se
 - **The newest pending day is read first.** A day with a very long session takes several nights, and the days after it must not wait.
 - **The nightly step may start new calls for 900 seconds**, not 180. A call takes about 40 seconds, so this is the twenty calls one run may make for a day.
 
+- **One prompt without an answer does not stop the run** (added 2026-12-23). The DLP boundary refuses an answer that holds something like a secret. A setting named `…Token:…` is enough, and the model writes it in some answers and not in others. Such an answer is asked for once more, then counted against its batch, as an unreadable reply is. A prompt nobody answered waits for the next night and is not counted. Two of those in a row, on one day or on two, mean the provider is down: the run stops and the step fails.
+
 ## Consequences
 
 - The model reads more: on the owner's machine an ordinary day needs one to six calls instead of one to three. A day with a very long session can need several nights.

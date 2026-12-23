@@ -10,6 +10,7 @@ import json
 import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -189,9 +190,9 @@ def test_consolidation_gives_its_provider_the_compile_ceiling(monkeypatch) -> No
 
     def fake_call(prompt, system_prompt, max_tokens=0):
         seen.append(llm_client._CALL_CEILING_S)
-        return "ok"
+        return SimpleNamespace(text="ok")
 
-    monkeypatch.setattr(llm_client, "call_llm", fake_call)
+    monkeypatch.setattr(llm_client, "call_llm_outcome", fake_call)
 
     assert (episode_consolidation._call_provider("records"), seen) == ("ok", [episode_consolidation.CONSOLIDATION_PROVIDER_CEILING_S])
 
