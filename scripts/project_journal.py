@@ -59,6 +59,9 @@ MAX_PROJECT_HANDOFF_CHARS = 2400
 # every failed command is one, so an unbounded list costs the session its whole memory.
 HANDOFF_BLOCKER_BYTES = 1000
 FAILED_COMMAND_PREFIX = "failed:"
+# Most failed commands are one-off and never run again, so nothing ever closes them.
+# After a day a failure says little about the work now, and the session does not read it.
+FAILED_COMMAND_SHOWN_FOR = timedelta(hours=24)
 _MAX_VALUE_CHARS = 240
 _MAX_LIST_ITEMS = {
     "next_actions": 5,
@@ -526,12 +529,30 @@ def _handoff_section_text(title: str, values: Sequence[tuple[str, str]]) -> str:
     return "\n".join([f"## {title}", *(_handoff_line(*item) for item in values)])
 
 
-def _blockers_that_fit(blockers: Mapping[str, str]) -> set[str]:
+def _failure_time(value: str) -> datetime | None:
+    """When a derived failure happened: the date its value ends with."""
+    try:
+        moment = _parse_timestamp(value.rpartition(" — ")[2])
+    except ValueError:
+        return None
+    return moment if moment.tzinfo is not None else moment.replace(tzinfo=timezone.utc)
+
+
+def _is_stale_failure(item_id: str, value: str, now: datetime) -> bool:
+    if not item_id.startswith(FAILED_COMMAND_PREFIX):
+        return False
+    moment = _failure_time(value)
+    return moment is not None and now - moment > FAILED_COMMAND_SHOWN_FOR
+
+
+def _blockers_that_fit(blockers: Mapping[str, str], now: datetime) -> set[str]:
     """The blockers a session reads: recorded ones first, then the newest failures.
 
     One is always kept, so an oversized blocker is seen rather than counted.
     """
-    newest_first = list(reversed(blockers))
+    newest_first = [
+        name for name in reversed(blockers) if not _is_stale_failure(name, blockers[name], now)
+    ]
     ranked = sorted(newest_first, key=lambda name: name.startswith(FAILED_COMMAND_PREFIX))
     kept: set[str] = set()
     used = 0
@@ -543,8 +564,11 @@ def _blockers_that_fit(blockers: Mapping[str, str]) -> set[str]:
     return kept
 
 
-def _handoff_blockers_text(blockers: Mapping[str, str]) -> str:
-    kept = _blockers_that_fit(blockers)
+def _handoff_blockers_text(blockers: Mapping[str, str], now: datetime) -> str:
+    """The section's text, or nothing when no blocker is worth a session's attention."""
+    kept = _blockers_that_fit(blockers, now)
+    if not kept:
+        return ""
     text = _handoff_section_text(
         "Blockers", [item for item in blockers.items() if item[0] in kept]
     )
@@ -565,7 +589,7 @@ def _handoff_identifiers(project: ProjectProjection) -> str:
 
 
 def _handoff_sections(
-    project: ProjectProjection, max_actions: int
+    project: ProjectProjection, max_actions: int, now: datetime
 ) -> list[tuple[str, str, str, bool]]:
     sections: list[tuple[str, str, str, bool]] = [
         ("title", f"# Work state: {project.label or project.project}", "handoff", True)
@@ -581,10 +605,9 @@ def _handoff_sections(
             sections.append(
                 (title, _handoff_section_text(title, values), priority_class, True)
             )
-    if project.blockers:
-        sections.append(
-            ("Blockers", _handoff_blockers_text(project.blockers), "blocker", True)
-        )
+    blockers = _handoff_blockers_text(project.blockers, now)
+    if blockers:
+        sections.append(("Blockers", blockers, "blocker", True))
     if project.legacy_context:
         sections.append(
             ("legacy", f"## Legacy context\n{project.legacy_context}", "history", True)
@@ -597,6 +620,7 @@ def build_handoff_items(
     project: ProjectProjection,
     *,
     max_actions: int = 3,
+    now: datetime | None = None,
 ) -> tuple[ContextItem, ...]:
     """Build the complete semantic items used for SessionStart handoff."""
     max_actions = _require_handoff_bounds(project, max_actions)
@@ -619,7 +643,7 @@ def build_handoff_items(
             priority_class=priority_class,
         )
         for index, (name, text, priority_class, mandatory) in enumerate(
-            _handoff_sections(project, max_actions)
+            _handoff_sections(project, max_actions, now or _utc_now())
         )
     )
 
