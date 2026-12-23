@@ -35,6 +35,7 @@ from memory_state import (
     windows_background_options,
 )
 from project_journal import (
+    FAILED_COMMAND_PREFIX,
     SESSION_START_RECOVERY_SECONDS,
     CheckpointDecision,
     CheckpointReducer,
@@ -936,7 +937,7 @@ def _derived_blocker(
     tool, target = _derived_target(payload)
     if not tool:
         return []
-    return [_upsert(f"failed:{tool}:{target[:80]}", f"{tool} failed: {target}", at)]
+    return [_upsert(f"{FAILED_COMMAND_PREFIX}{tool}:{target[:80]}", f"{tool} failed: {target}", at)]
 
 
 def _derived_current_task(payload: Mapping[str, Any], at: object) -> dict[str, str]:

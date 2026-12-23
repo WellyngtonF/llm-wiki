@@ -30,6 +30,13 @@ Versioning follows [Semantic Versioning](https://semver.org/).
   nightly completes the few that do not, and the records already cut whose transcript
   still exists.
 
+- **A session gets its memory however many commands failed before it.** Every failed
+  command is an open blocker, and the start of a session carried all of them as text it
+  could not leave out. About twenty were enough to pass the budget, and the session then
+  got an error instead of its context. Blockers now take at most about 1,000 bytes: those
+  an agent recorded first, then the newest failures, and a line that says how many more
+  are in the project's journal.
+
 - **The nightly consolidation reads every session whole, and each text once** (ADR 0026).
   It read about 16,000 characters of each record, its two ends, so the middle of a long
   session never became a note. A long record is now read in several prompts. A session

@@ -1,6 +1,6 @@
 """Sealing a full journal does not drop blockers that nobody closed.
 
-The session handoff shows every open blocker, but the rotation snapshot kept only
+The session handoff counts every open blocker, but the rotation snapshot kept only
 the last five: seven open blockers before a rotation were five after it.
 """
 
