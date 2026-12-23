@@ -1979,7 +1979,7 @@ def test_evidence_quote_must_be_inside_cited_timestamp_block(vault):
 
     inputs = compile_memory.snapshot_compile_inputs([daily])
 
-    with pytest.raises(ValueError, match="immutable snapshot"):
+    with pytest.raises(ValueError, match=r"timestamp '10:00:00' bound in 0 of 1 part"):
         compile_memory.validate_compile_plan(_semantic_plan(), inputs)
 
 

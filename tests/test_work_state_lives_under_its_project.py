@@ -55,14 +55,27 @@ def vault(tmp_path, monkeypatch):
     monkeypatch.setenv("LLM_WIKI_STATE_ROOT", str(state_root))
     monkeypatch.setattr(integration_adapter, "spawn_detached", lambda args: None)
     _forget_called_delegates()
+    known = set(sys.modules)
     yield root
     _forget_called_delegates()
+    _forget_scripts_imported_since(known)
 
 
 def _forget_called_delegates() -> None:
     """The hook calls these in its own process, and each binds the vault on import."""
     for name in integration_adapter.CALLED_DELEGATES:
         sys.modules.pop(Path(name).stem, None)
+
+
+def _forget_scripts_imported_since(known: set[str]) -> None:
+    """A script first imported here bound this test's vault, which is deleted next.
+
+    `build_guardrails` was one: the next session start in the same process read the
+    deleted vault and answered nothing.
+    """
+    for name in set(sys.modules) - known:
+        if (SCRIPTS_DIR / f"{name}.py").is_file():
+            del sys.modules[name]
 
 
 def _repository(tmp_path: Path, name: str = "backend") -> Path:

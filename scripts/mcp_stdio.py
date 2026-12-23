@@ -41,7 +41,7 @@ class StandardStreams:
         self.input = os.dup(0)
         self.output = os.dup(1)
         self._saved = (os.dup(0), os.dup(1))
-        null = os.open(os.devnull, os.O_RDWR)
+        null = os.open(os.devnull, os.O_RDWR | getattr(os, "O_BINARY", 0))
         try:
             os.dup2(null, 0)
             os.dup2(null, 1)

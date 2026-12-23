@@ -40,6 +40,7 @@ from secret_redact import redact_secrets  # noqa: E402
 FAILURE_LOG = REPORTS_DIR / "capture-failures.jsonl"
 MAX_FAILURE_LOG_BYTES = 256 * 1024
 MAX_FAILURE_KINDS = 32
+# One line of exception text in the failure log; a longer one is cut.
 MAX_REASON_CHARS = 200
 STATE_KEY = "capture_failures"
 

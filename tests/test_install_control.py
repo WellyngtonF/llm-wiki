@@ -1160,7 +1160,15 @@ def test_native_installers_delegate_persistent_mutation_only_after_smoke() -> No
     assert "crontab -l" not in shell
     assert 'install_control.py" install' in shell
     assert shell.index('ok "Production smoke passed"') < shell.index('install_control.py" install')
-    assert "[Environment]::SetEnvironmentVariable" not in powershell
+    # ADR 0008: with `-SharedMcp`, Windows clients read the token from the user
+    # environment. It is the one variable the installer writes by itself.
+    token_write = '[Environment]::SetEnvironmentVariable("LLMWIKI_MCP_TOKEN", $mcpToken, "User")'
+    assert powershell.count("[Environment]::SetEnvironmentVariable") == powershell.count(token_write) == 1
+    assert (
+        powershell.index('Ok "Production smoke passed"')
+        < powershell.index("if ($SharedMcp) {")
+        < powershell.index(token_write)
+    )
     assert '& ".\\scripts\\install-scheduled-tasks.ps1"' not in powershell
     assert '"scripts\\install_control.py"' in powershell
     smoke_index = powershell.index('Ok "Production smoke passed"')

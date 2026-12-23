@@ -24,7 +24,9 @@ from secret_redact import redact_secrets
 
 FILE_NAME = "acknowledged-refusals.json"
 SCHEMA_VERSION = "acknowledged-refusals/v1"
+# The whole acknowledgements file, read and written in one piece.
 MAX_FILE_BYTES = 4 * 1024 * 1024
+# The operator's own reason; a longer one is refused, not cut.
 MAX_REASON_CHARS = 500
 _TRANSACTION_ID = re.compile(r"[0-9a-f]{32}")
 

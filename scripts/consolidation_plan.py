@@ -29,6 +29,7 @@ from session_evidence import (  # noqa: E402
     split_record,
 )
 
+# Session records, or pieces of long ones, that one consolidation call reads.
 MAX_RECORDS = 12
 MAX_PROMPT_CHARS = 200_000
 # A shorter block can be the same words with another meaning: "yes, do it".
