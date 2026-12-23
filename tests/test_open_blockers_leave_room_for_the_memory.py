@@ -91,7 +91,7 @@ def test_a_hundred_failed_commands_still_leave_the_session_its_context() -> None
 def test_the_newest_failures_are_shown_and_the_rest_are_counted() -> None:
     text = _blockers_text(_failures(40))
     lines = text.splitlines()
-    shown = [line for line in lines if line.startswith("- `failed:")]
+    shown = [line for line in lines if line.startswith("- Bash failed:")]
 
     assert len(text.encode()) <= HANDOFF_BLOCKER_BYTES + 120
     assert "run 039" in shown[-1]
@@ -110,7 +110,7 @@ def test_a_list_that_fits_is_shown_whole_and_in_order() -> None:
     blockers = {"failed:Bash:make": "Bash failed: make", "a": "first", "b": "second"}
 
     assert _blockers_text(blockers) == (
-        "## Blockers\n- `failed:Bash:make`: Bash failed: make\n- `a`: first\n- `b`: second"
+        "## Blockers\n- Bash failed: make\n- `a`: first\n- `b`: second"
     )
 
 
