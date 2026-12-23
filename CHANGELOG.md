@@ -125,6 +125,12 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- **A setting name in backticks is not taken for a secret.** The backtick that closes a
+  Markdown span was read as a quote around the value, so `` `ServiceToken:SkipLocalRenewal` ``
+  was redacted, and a model answer that named it was refused whole. The value is now read
+  as the bare one it is. A value with a digit, a known prefix or quotes of its own is
+  still redacted.
+
 - **The importer of past transcripts keeps the whole conversation**
   (`backfill_sessions.py`, ADR 0024). It stopped at the first 8 MB of a transcript; it now
   reads all of it, and a conversation longer than one record becomes several. A subagent's

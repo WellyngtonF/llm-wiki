@@ -103,6 +103,32 @@ _BLOBS_INSIDE_SLASH_RUNS = {
 }
 
 
+def test_a_name_inside_a_markdown_span_is_read_as_the_bare_name_it_is():
+    """The closing backtick was taken for a quote, and a setting name for a secret."""
+    from secret_redact import redact_secrets
+
+    names = ("ServiceToken:SkipLocalRenewal", "token: owner_token", "Secrets.Token=lease.token")
+    for name in names:
+        assert redact_secrets(f"keep `{name}` on") == f"keep `{name}` on", name
+
+
+def test_a_credential_inside_a_markdown_span_is_still_redacted():
+    from secret_redact import redact_secrets
+
+    texts = (
+        "`password: " + "hunter2hunter2`",
+        "`API_KEY=" + "a8f3k2m9x1q7`",
+        "`token: " + "ghp_abcdefghijklmnopqrstuvwxyz012345`",
+        # The value itself is quoted, whatever the quote is.
+        "token=" + "`correcthorse`",
+        "`password='" + "correcthorse'`",
+        'password="' + 'correcthorse"',
+        "password=" + "correcthorse\"",
+    )
+    for text in texts:
+        assert "[REDACTED" in redact_secrets(text), text
+
+
 def test_a_blob_reached_through_slashes_is_still_redacted():
     """`/` is a base64 character; a run that hides a payload is not a path."""
     from secret_redact import redact_secrets

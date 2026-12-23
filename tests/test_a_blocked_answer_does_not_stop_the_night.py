@@ -121,10 +121,10 @@ def test_no_second_question_after_the_time_is_up(night):
 
 
 # Built here, so no file of the repository holds something that looks like a secret.
-SETTING = "ServiceToken" + ":SkipLocalRenewal"
+CREDENTIAL = "password=" + "hunter2hunter2"
 
 
-@pytest.mark.parametrize("answer, blocked", [(f"keep `{SETTING}` on", True), ("[]", False), ("", False)])
+@pytest.mark.parametrize("answer, blocked", [(f"use {CREDENTIAL}", True), ("[]", False), ("", False)])
 def test_only_an_answer_the_boundary_refused_is_called_blocked(monkeypatch, answer, blocked):
     monkeypatch.setenv("MEMORY_LLM_PROVIDER", "fake")
     monkeypatch.setenv("MEMORY_LLM_FAKE_RESPONSE", answer)
