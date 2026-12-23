@@ -125,7 +125,7 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
-- **The suite passes on a developer's machine.** 39 tests failed or broke at cleanup on a
+- **The suite passes on a developer's machine.** Thirty-nine failed or broke at cleanup on a
   Mac. pytest deleted a test's tree while the test's replaced system calls were still in
   place. The developer's own `MEMORY_*` settings reached the tests, an exported provider
   included. Two tests depended on their order, one on the machine's speed, and one on how
