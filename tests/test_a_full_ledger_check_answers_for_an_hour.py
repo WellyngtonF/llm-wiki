@@ -131,6 +131,9 @@ def test_only_an_entry_point_that_asks_accepts_or_leaves_a_receipt(
 ) -> None:
     state_root, _project = adopted_capture_vault(tmp_path, monkeypatch, integration_adapter)
     vault = tmp_path / "vault"
+    # A file written less than 20 ms ago is read again within one process. On a fast
+    # machine that was true of the first opening here and not of the last.
+    monkeypatch.setattr(reliable_memory, "_SETTLED_FILE_NS", 0)
 
     def opened_in_a_new_process() -> int:
         reliable_memory._SOUND_DATABASES.clear()
