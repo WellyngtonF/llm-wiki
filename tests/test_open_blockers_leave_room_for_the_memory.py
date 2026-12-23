@@ -8,7 +8,10 @@ session then got a budget failure instead of its context.
 from __future__ import annotations
 
 import sys
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+
+import pytest
 
 SCRIPTS_DIR = Path(__file__).resolve().parent.parent / "scripts"
 if str(SCRIPTS_DIR) not in sys.path:
@@ -31,11 +34,23 @@ def _failures(count: int) -> dict[str, str]:
     }
 
 
-def _blockers_text(blockers: dict[str, str]) -> str:
+NOW = datetime(2026, 1, 10, 12, 0, tzinfo=timezone.utc)
+
+
+def _blocker_items(blockers: dict[str, str]) -> list[ContextItem]:
     items = build_handoff_items(
-        ProjectProjection(project="demo", blockers=blockers, last_applied_sequence=1)
+        ProjectProjection(project="demo", blockers=blockers, last_applied_sequence=1), now=NOW
     )
-    return next(item.text for item in items if item.priority_class == "blocker")
+    return [item for item in items if item.priority_class == "blocker"]
+
+
+def _blockers_text(blockers: dict[str, str]) -> str:
+    [item] = _blocker_items(blockers)
+    return item.text
+
+
+def _dated(text: str, age: timedelta) -> str:
+    return f"{text} — {(NOW - age).isoformat(timespec='seconds')}"
 
 
 def _guardrails() -> ContextItem:
@@ -117,3 +132,47 @@ def test_the_failure_the_adapter_derives_is_the_kind_the_handoff_ranks_last() ->
     )
 
     assert operation["id"].startswith(FAILED_COMMAND_PREFIX)
+
+
+def test_a_failed_command_is_shown_for_a_day() -> None:
+    text = _blockers_text(
+        {
+            "failed:Bash:old": _dated("Bash failed: old", timedelta(hours=24, seconds=1)),
+            "failed:Bash:new": _dated("Bash failed: new", timedelta(hours=24)),
+        }
+    )
+
+    assert "Bash failed: new" in text
+    assert "Bash failed: old" not in text
+    assert text.endswith("- Not shown: 1 more, in this project's `journal.md`.")
+
+
+def test_only_old_failures_leave_no_blockers_section() -> None:
+    old = {"failed:Bash:old": _dated("Bash failed: old", timedelta(days=30))}
+
+    assert _blocker_items(old) == []
+
+
+def test_a_recorded_blocker_does_not_expire() -> None:
+    old = {"release": _dated("Waiting for the owner", timedelta(days=30))}
+
+    assert "Waiting for the owner" in _blockers_text(old)
+
+
+@pytest.mark.parametrize("value", ["Bash failed: make", "Bash failed: make — last week"])
+def test_a_failure_with_no_readable_date_is_shown(value: str) -> None:
+    assert value in _blockers_text({"failed:Bash:make": value})
+
+
+def test_a_date_without_a_zone_is_read_as_utc() -> None:
+    old = {"failed:Bash:make": "Bash failed: make — 2026-01-01T00:00:00"}
+
+    assert _blocker_items(old) == []
+
+
+def test_the_date_the_adapter_writes_is_the_one_the_handoff_reads() -> None:
+    from integration_adapter import _derived_value
+
+    old = _derived_value("Bash failed: " + "x" * 400, NOW - timedelta(days=2))
+
+    assert _blocker_items({"failed:Bash:x": old}) == []
