@@ -778,8 +778,8 @@ def claude_settings_template(root: Path) -> dict[str, object]:
 
 # --- Codex hooks --------------------------------------------------------------
 #
-# Codex owns no environment: its handlers reach the vault through the profile
-# fragment the same transaction writes. Whether the hooks may be written at all
+# Codex owns no environment, and the profile fragment does not reach a hook it runs, so
+# on POSIX each command carries what it needs (`codex_hook_identity`). Whether the hooks may be written at all
 # is a separate question — inline hooks in `config.toml` can disable, duplicate,
 # or contradict the file ones — and that check stays where it is, in
 # `codex_memory`, ahead of the install.
@@ -817,11 +817,29 @@ def codex_hooks_resource(
     )
 
 
-def codex_hooks_template(root: Path) -> dict[str, object]:
+def codex_hooks_template(root: Path, state_root: Path, uv_path: Path) -> dict[str, object]:
+    """Codex's hooks for this vault: on POSIX each command carries its paths and provider."""
     template = _decode_object(_template_raw(root, "integrations/codex/hooks.json"))
-    if "hooks" not in template:
+    if not isinstance(template.get("hooks"), dict):
         raise InstallControlError("integration_codex_template_invalid")
+    if os.name != "nt":
+        _render_codex_commands(template["hooks"], root, state_root, uv_path)
     return template
+
+
+def _render_codex_commands(
+    events: dict[str, list], root: Path, state_root: Path, uv_path: Path
+) -> None:
+    from codex_hook_identity import rendered_codex_command
+
+    provider = provider_environment()
+    handlers = [
+        handler for groups in events.values() for group in groups for handler in group["hooks"]
+    ]
+    for handler in handlers:
+        handler["command"] = rendered_codex_command(
+            handler["command"], root.resolve(), state_root, uv_path, provider
+        )
 
 
 def _refuse_retired_write(_value: bytes | None) -> None:

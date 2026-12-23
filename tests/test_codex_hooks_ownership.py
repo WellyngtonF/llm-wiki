@@ -131,7 +131,7 @@ def test_a_group_mixing_our_handler_with_the_users_is_refused(
 
 
 def test_the_shipped_template_is_accepted() -> None:
-    template = _hooks_module().codex_hooks_template(ROOT)
+    template = _hooks_module().codex_hooks_template(ROOT, ROOT, Path("/opt/uv"))
 
     assert "SessionStart" in template["hooks"]
 

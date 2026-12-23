@@ -19,7 +19,7 @@ def _hooks_module():
 def _codex_resource(hooks, destination: Path):
     return hooks.codex_hooks_resource(
         destination,
-        hooks.codex_hooks_template(ROOT),
+        hooks.codex_hooks_template(ROOT, ROOT, Path("/opt/uv")),
         config_existed=destination.exists(),
     )
 

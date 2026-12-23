@@ -11,7 +11,6 @@ import math
 import os
 import re
 import secrets
-import shlex
 import shutil
 import sqlite3
 import stat
@@ -5773,32 +5772,40 @@ def _expected_codex_hooks(root: Path, ours: list) -> tuple[list | None, str]:
     return expected, ""
 
 
-def _rendered_codex_hook_command(root: Path, command: str) -> str:
-    """Recognize one explicit POSIX installation, without executing its shell."""
+def _known_uv_paths() -> set[Path]:
+    """Where the installer finds `uv`: its own default place, or the one on PATH.
+
+    The installer resolves links first, so the target of each is known too.
+    """
+    on_path = shutil.which("uv")
+    found = {Path.home() / ".local" / "bin" / "uv"} | ({Path(on_path)} if on_path else set())
+    return found | {path.resolve() for path in found}
+
+
+def _known_state_roots(root: Path) -> set[Path]:
+    configured = os.environ.get("LLM_WIKI_STATE_ROOT")
+    return {root} | ({Path(configured)} if configured else set())
+
+
+def _rendered_codex_hook_commands(root: Path, command: str, installed: str) -> set[str]:
+    """What the POSIX installer writes for this command, with the installed provider choice."""
+    from codex_hook_identity import carried_environment, rendered_codex_command
+    from integration_hook_config import PROVIDER_ENV_KEYS
+
     root = root.resolve()
-    prefix = shlex.join([
-        "env", f"LLM_WIKI_ROOT={root}", f"LLM_WIKI_STATE_ROOT={root}",
-        str(Path.home() / ".local" / "bin" / "uv"),
-    ])
-    rendered = command.removeprefix("uv ")
-    rendered = rendered.replace('"$LLM_WIKI_ROOT"', shlex.quote(str(root)))
-    return f"{prefix} {_rendered_script_paths(rendered, root)}"
+    carried = carried_environment(installed)
+    provider = {name: carried[name] for name in PROVIDER_ENV_KEYS if name in carried}
+    return {
+        rendered_codex_command(command, root, state_root, uv, provider)
+        for state_root in _known_state_roots(root)
+        for uv in _known_uv_paths()
+    }
 
 
-def _rendered_script_paths(rendered: str, root: Path) -> str:
-    """Each of our scripts as the installer spells it: its quoted absolute path."""
-    from codex_hook_identity import OUR_CODEX_SCRIPTS
-
-    for name in OUR_CODEX_SCRIPTS:
-        script = shlex.quote(str(root / "scripts" / name))
-        rendered = rendered.replace(f'"$LLM_WIKI_ROOT/scripts/{name}"', script)
-    return rendered
-
-
-def _codex_hook_commands(root: Path, command: str) -> set[str]:
+def _codex_hook_commands(root: Path, command: str, installed: str) -> set[str]:
     if os.name == "nt" or not command.startswith("uv "):
         return {command}
-    return {command, _rendered_codex_hook_command(root, command)}
+    return {command, *_rendered_codex_hook_commands(root, command, installed)}
 
 
 def _canonical_codex_event(event: object) -> object:
@@ -5809,7 +5816,8 @@ def _canonical_codex_event(event: object) -> object:
 
 
 def _codex_hook_matches(wanted: dict, hook: dict, root: Path) -> bool:
-    if hook.get("command") not in _codex_hook_commands(root, wanted["command"]):
+    installed = str(hook.get("command"))
+    if installed not in _codex_hook_commands(root, wanted["command"], installed):
         return False
     comparable = dict(hook, command=wanted["command"],
                       eventName=_canonical_codex_event(hook.get("eventName")))
