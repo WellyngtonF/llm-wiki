@@ -118,9 +118,14 @@ def _redact_patterns(text: str) -> str:
 
 
 def _unquote(value: str) -> tuple[bool, str]:
-    """Strip surrounding quotes and say whether there were any."""
+    """Strip surrounding quotes and say whether there were any.
+
+    A backtick at the end alone does not quote the value. It closes a Markdown span
+    opened before the key, as in `ServiceToken:SkipLocalRenewal`, so the value is
+    read as the bare one it is.
+    """
     stripped = value.strip(_QUOTE_CHARACTERS)
-    return stripped != value, stripped
+    return value not in (stripped, f"{stripped}`"), stripped
 
 
 def _value_is_code(value: str) -> bool:
