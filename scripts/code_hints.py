@@ -35,6 +35,7 @@ MAX_HINT_SYMBOLS = 200_000
 PAGE_ROWS = 10_000
 EXPORT_BUDGET_SECONDS = 300.0
 MAX_LOOKUP_ROWS = 3
+# One field of a hint line shown to the agent.
 MAX_FIELD_CHARS = 160
 _CHECKOUT_ID = re.compile(r"checkout:([0-9a-f]{64})")
 _UNPRINTABLE = re.compile(r"[\x00-\x1f\x7f]")

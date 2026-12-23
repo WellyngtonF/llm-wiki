@@ -43,6 +43,7 @@ from memory_state import ROOT, STATE_ROOT, update_state, windows_background_opti
 SCRIPTS_DIR = ROOT / "scripts"
 PROJECTS_DIR = ROOT / "knowledge" / "projects"
 SCRIPT_TIMEOUT_SECONDS = 10
+# The JSON Codex writes to a hook's standard input.
 MAX_HOOK_INPUT_BYTES = 64 * 1024
 MAX_HOOK_CONFIG_BYTES = 256 * 1024
 CODEX_PERMISSION_MODES = frozenset(

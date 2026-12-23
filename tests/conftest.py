@@ -36,6 +36,12 @@ if str(SCRIPTS) not in sys.path:
 
 # 1. Vault root — always pin to this checkout for hermetic subprocess hooks.
 os.environ["LLM_WIKI_ROOT"] = str(VAULT_ROOT)
+# The developer's own memory settings do not reach a test: an exported provider would
+# call a real model, and an exported context window changed what six tests measure.
+# A test that needs one of these sets it itself.
+for _name in [name for name in os.environ if name.startswith("MEMORY_")]:
+    del os.environ[_name]
+os.environ["MEMORY_LLM_PROVIDER"] = "fake"
 # A test that starts a server must not load models in the background by accident:
 # a closing server now waits for inference, and an unwaited one aborted the test
 # process at exit. Tests of the warm-up call it directly. See
@@ -200,6 +206,19 @@ def _no_writes_into_the_live_vault():
     assert not leaked, "tests wrote into the live vault: " + ", ".join(leaked[:20])
 
 
+@pytest.fixture
+def monkeypatch(tmp_path):  # noqa: ARG001
+    """pytest's `monkeypatch`, undone before the test's temporary tree is deleted.
+
+    pytest deletes a passed test's tree when `tmp_path` ends. The autouse fixture below
+    asks for `monkeypatch` first, so `tmp_path` used to end first, and the deletion ran
+    through the `os.unlink`, `os.scandir` or `os.stat` the test had replaced. Depending
+    on `tmp_path` fixes the order for every test.
+    """
+    with pytest.MonkeyPatch.context() as patch:
+        yield patch
+
+
 SHIPPED_APPEND_BUDGETS = "shipped_append_budgets"
 _APPEND_BUDGETS = (
     "daily_log_append.BREADCRUMB_APPEND_BUDGET_SECONDS",
@@ -242,8 +261,6 @@ def _unhurried_hook_appends(request, monkeypatch):
     )
 
 
-# Default fake provider for any accidental live LLM calls in unit tests.
-os.environ.setdefault("MEMORY_LLM_PROVIDER", "fake")
 
 
 # Which test was running when a process died, written to a file instead of the

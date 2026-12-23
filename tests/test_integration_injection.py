@@ -16,6 +16,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import textwrap
@@ -2813,11 +2814,25 @@ def test_unix_installer_timeout_stops_tests_and_aborts(tmp_path):
     assert (tmp_path / "child.stopped").exists(), _child_state(tmp_path)
 
 
+@pytest.fixture
+def interrupt_is_not_ignored():
+    """A shell that starts pytest with `&` leaves SIGINT ignored in every descendant.
+
+    bash cannot trap a signal it inherited as ignored, so the installer under test
+    never saw the INT. A Python handler becomes the default disposition in a child.
+    """
+    before = signal.signal(signal.SIGINT, signal.default_int_handler)
+    yield
+    signal.signal(signal.SIGINT, before)
+
+
 @pytest.mark.parametrize(
     ("signal_name", "expected_exit"),
     [("HUP", 129), ("INT", 130), ("TERM", 143)],
 )
-def test_unix_installer_signal_traps_cleanup_and_exit(tmp_path, signal_name, expected_exit):
+def test_unix_installer_signal_traps_cleanup_and_exit(
+    tmp_path, interrupt_is_not_ignored, signal_name, expected_exit
+):
     bash = _require_bash()
     section = _installer_test_section((ROOT / "install.sh").read_text(encoding="utf-8"))
     fake_bin = tmp_path / "bin"

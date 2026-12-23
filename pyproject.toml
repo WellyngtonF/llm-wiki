@@ -3,6 +3,8 @@ name = "llm-wiki"
 version = "4.0.0"
 requires-python = ">=3.10"
 dependencies = [
+    # `mcp_stdio` drives the transport with it; `mcp` brings the same package.
+    "anyio>=4.5,<5",
     "mcp>=1.29,<2",
     # The canonical frontmatter reader (corpus_snapshot) needs it on every install. See
     # docs/research/2026-09-14-a-base-install-can-search.md.

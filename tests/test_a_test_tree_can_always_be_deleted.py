@@ -51,3 +51,19 @@ def test_the_suite_keeps_only_the_trees_of_failed_tests():
     pyproject = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
 
     assert 'tmp_path_retention_policy = "failed"' in pyproject
+
+
+def test_a_replaced_system_call_is_given_back_before_the_tree_is_deleted(monkeypatch, tmp_path) -> None:
+    """The failure, if any, comes at teardown: pytest deletes this tree through `os.unlink`."""
+    (tmp_path / "file").write_text("x", encoding="utf-8")
+
+    def refuse(path):
+        raise AssertionError(f"the tree was deleted through a test's own replacement: {path}")
+
+    monkeypatch.setattr(os, "unlink", refuse)
+
+
+def test_the_developers_memory_settings_do_not_reach_a_test() -> None:
+    assert {name: value for name, value in os.environ.items() if name.startswith("MEMORY_")} == {
+        "MEMORY_LLM_PROVIDER": "fake"
+    }

@@ -125,6 +125,13 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- **The suite passes on a developer's machine.** 39 tests failed or broke at cleanup on a
+  Mac. pytest deleted a test's tree while the test's replaced system calls were still in
+  place. The developer's own `MEMORY_*` settings reached the tests, an exported provider
+  included. Two tests depended on their order, one on the machine's speed, and one on how
+  the shell had started pytest. On the product side, `anyio`, which `mcp_stdio` imports, is
+  now a declared dependency, and `mcp_stdio` opens the null device untranslated.
+
 - **A setting name in backticks is not taken for a secret.** The backtick that closes a
   Markdown span was read as a quote around the value, so `` `ServiceToken:SkipLocalRenewal` ``
   was redacted, and a model answer that named it was refused whole. The value is now read

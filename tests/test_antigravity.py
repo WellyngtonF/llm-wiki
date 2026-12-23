@@ -22,8 +22,8 @@ def _payload(event: str, **extra: object) -> dict[str, object]:
     return {
         "hookEventName": event,
         "conversationId": "conv-1",
-        "cwd": "/home/me/.t3/userdata/attachments",
-        "workspacePaths": ["/home/me/.t3/userdata/attachments", "/work/repo"],
+        "cwd": "/work/attachments",
+        "workspacePaths": ["/work/attachments", "/work/repo"],
         "transcriptPath": "/g/antigravity-acp/brain/conv-1/transcript_full.jsonl",
         **extra,
     }
@@ -68,7 +68,7 @@ def test_a_folder_outside_git_is_not_the_worktree(
 def test_without_a_repository_the_cwd_stands(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(_hook(), "_is_repository", lambda _name: False)
 
-    assert _hook().worktree(_payload("Stop")) == "/home/me/.t3/userdata/attachments"
+    assert _hook().worktree(_payload("Stop")) == "/work/attachments"
 
 
 def test_a_command_breadcrumb_prefers_the_command_cwd(repositories) -> None:
