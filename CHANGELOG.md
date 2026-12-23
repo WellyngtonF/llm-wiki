@@ -125,6 +125,13 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- **Codex hooks work when an app starts Codex.** Codex runs a hook in a login shell, which
+  does not read `.zshrc`, so `$LLM_WIKI_ROOT` was empty under T3 Code and every hook
+  failed. On macOS and Linux the installer now writes each command with the vault's
+  paths, `uv`'s path and the installed provider choice. Codex asks to review a hook whose
+  command changed: open `/hooks` once after the install, and again after changing the
+  provider or its model.
+
 - **The suite passes on a developer's machine.** Thirty-nine failed or broke at cleanup on a
   Mac. pytest deleted a test's tree while the test's replaced system calls were still in
   place. The developer's own `MEMORY_*` settings reached the tests, an exported provider

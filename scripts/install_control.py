@@ -4790,6 +4790,7 @@ def _ide_hook_factories(
     home: Path,
     state_root: Path | None,
     metadata: Mapping[str, Mapping[str, object]],
+    uv_path: Path,
 ) -> dict[str, Callable[[], ManagedResource]]:
     """One factory per owned host resource, built only when it is selected.
 
@@ -4822,7 +4823,7 @@ def _ide_hook_factories(
         ),
         "codex-user-hooks": lambda: codex_hooks_resource(
             _codex_hooks_destination(home),
-            codex_hooks_template(root),
+            codex_hooks_template(root, state_root or root, uv_path),
             config_existed=_recorded_config_existed(metadata, "codex-user-hooks"),
         ),
     }
@@ -4900,7 +4901,7 @@ def _selected_ide_hook_resources(
         "claude-user-settings": claude_settings,
         "codex-user-hooks": codex_hooks,
     }
-    factories = _ide_hook_factories(root, home, state_root, metadata or {})
+    factories = _ide_hook_factories(root, home, state_root, metadata or {}, uv_path)
     return [
         *(factories[key]() for key, selected in wanted.items() if selected),
         *_claude_profile_resources(root, state_root, claude_profiles, metadata or {}),

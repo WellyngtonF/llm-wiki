@@ -7,6 +7,7 @@ the doctor recognises it on POSIX only; those tests are POSIX tests.
 """
 import json
 import os
+import subprocess
 from pathlib import Path
 
 import doctor
@@ -54,15 +55,55 @@ def _verdict(root: Path, command: str, trust: str = "trusted"):
     return doctor._codex_hooks_verdict(root, hooks)
 
 
+def _written_hooks(root: Path, uv: Path | None = None) -> list[dict]:
+    """What the installer writes, in the shape Codex reports a hook."""
+    from integration_hook_config import codex_hooks_template
+
+    _template(root)
+    template = codex_hooks_template(root, root, uv or Path.home() / ".local" / "bin" / "uv")
+    return [
+        dict(eventName=event, matcher=group.get("matcher"), command=handler["command"],
+             enabled=True, trustStatus="trusted")
+        for event, groups in template["hooks"].items()
+        for group in groups
+        for handler in group["hooks"]
+    ]
+
+
 @posix_rendering
 def test_rendered_graph_hooks_are_ours_and_accepted(tmp_path):
-    destination = _template(tmp_path)
-    expected = doctor._expected_codex_runtime_hooks(destination)
-    rendered = [dict(wanted, command=doctor._rendered_codex_hook_command(tmp_path, wanted["command"]),
-                     enabled=True, trustStatus="trusted") for wanted in expected]
-    owned = doctor._codex_owned_hooks(rendered)
+    written = _written_hooks(tmp_path)
+    owned = doctor._codex_owned_hooks(written)
     assert (len(owned), doctor._codex_hooks_verdict(tmp_path, owned)) == (
-        len(expected), (True, "runtime_hooks_active"))
+        len(written), (True, "runtime_hooks_active"))
+
+
+@posix_rendering
+def test_the_installed_choice_of_provider_is_carried_and_accepted(tmp_path, monkeypatch):
+    monkeypatch.setenv("MEMORY_LLM_PROVIDER", "claude")
+    monkeypatch.setenv("MEMORY_CLAUDE_MODEL", "a-model")
+    written = _written_hooks(tmp_path)
+    monkeypatch.delenv("MEMORY_CLAUDE_MODEL")
+
+    assert all(" MEMORY_LLM_PROVIDER=claude MEMORY_CLAUDE_MODEL=a-model " in hook["command"] for hook in written)
+    assert doctor._codex_hooks_verdict(tmp_path, written) == (True, "runtime_hooks_active")
+
+
+@posix_rendering
+def test_a_written_hook_finds_the_vault_without_the_profile(tmp_path):
+    """Codex runs `$SHELL -lc`, and an app started from the Dock has no `LLM_WIKI_ROOT`."""
+    vault = tmp_path / "a vault"
+    uv = tmp_path / "bin" / "uv"
+    uv.parent.mkdir()
+    uv.write_text('#!/bin/sh\nprintf "%s\\n" "$LLM_WIKI_ROOT" "$LLM_WIKI_STATE_ROOT" "$@"\n')
+    uv.chmod(0o755)
+    command = _written_hooks(vault, uv)[0]["command"]
+
+    said = subprocess.run(["/bin/sh", "-lc", command], env={"HOME": str(tmp_path)},
+                          capture_output=True, text=True, check=True).stdout.splitlines()
+
+    assert said == [str(vault), str(vault), "run", "--locked", "--no-sync", "--directory", str(vault),
+                    "python", f"{vault}/scripts/codex_memory.py", "hook"]
 
 
 @pytest.mark.parametrize("trust,expected", [
