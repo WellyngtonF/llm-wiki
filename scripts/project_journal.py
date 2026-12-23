@@ -55,6 +55,10 @@ MAX_PROJECTION_BYTES = 1024 * 1024
 MAX_JOURNAL_EVENTS = 1000
 SESSION_START_RECOVERY_SECONDS = 0.25
 MAX_PROJECT_HANDOFF_CHARS = 2400
+# What the open blockers may take of a session's context. They are mandatory there, and
+# every failed command is one, so an unbounded list costs the session its whole memory.
+HANDOFF_BLOCKER_BYTES = 1000
+FAILED_COMMAND_PREFIX = "failed:"
 _MAX_VALUE_CHARS = 240
 _MAX_LIST_ITEMS = {
     "next_actions": 5,
@@ -514,10 +518,40 @@ def _require_handoff_bounds(project: ProjectProjection, max_actions: int) -> int
     return min(max_actions, 3)
 
 
+def _handoff_line(item_id: str, value: str) -> str:
+    return f"- `{item_id}`: {value}"
+
+
 def _handoff_section_text(title: str, values: Sequence[tuple[str, str]]) -> str:
-    return "\n".join(
-        [f"## {title}", *(f"- `{item_id}`: {value}" for item_id, value in values)]
+    return "\n".join([f"## {title}", *(_handoff_line(*item) for item in values)])
+
+
+def _blockers_that_fit(blockers: Mapping[str, str]) -> set[str]:
+    """The blockers a session reads: recorded ones first, then the newest failures.
+
+    One is always kept, so an oversized blocker is seen rather than counted.
+    """
+    newest_first = list(reversed(blockers))
+    ranked = sorted(newest_first, key=lambda name: name.startswith(FAILED_COMMAND_PREFIX))
+    kept: set[str] = set()
+    used = 0
+    for item_id in ranked:
+        used += len(_handoff_line(item_id, blockers[item_id]).encode("utf-8")) + 1
+        if kept and used > HANDOFF_BLOCKER_BYTES:
+            break
+        kept.add(item_id)
+    return kept
+
+
+def _handoff_blockers_text(blockers: Mapping[str, str]) -> str:
+    kept = _blockers_that_fit(blockers)
+    text = _handoff_section_text(
+        "Blockers", [item for item in blockers.items() if item[0] in kept]
     )
+    hidden = len(blockers) - len(kept)
+    if not hidden:
+        return text
+    return f"{text}\n- Not shown: {hidden} more, in this project's `journal.md`."
 
 
 def _handoff_identifiers(project: ProjectProjection) -> str:
@@ -540,7 +574,6 @@ def _handoff_sections(
         ("Active goal", list(project.goal.items())[-1:], "handoff"),
         ("Active task", list(project.current_task.items())[-1:], "handoff"),
         ("Next actions", list(project.next_actions.items())[-max_actions:], "handoff"),
-        ("Blockers", list(project.blockers.items()), "blocker"),
         ("Recent decisions", list(project.decisions.items())[-5:], "decision"),
     )
     for title, values, priority_class in named:
@@ -548,6 +581,10 @@ def _handoff_sections(
             sections.append(
                 (title, _handoff_section_text(title, values), priority_class, True)
             )
+    if project.blockers:
+        sections.append(
+            ("Blockers", _handoff_blockers_text(project.blockers), "blocker", True)
+        )
     if project.legacy_context:
         sections.append(
             ("legacy", f"## Legacy context\n{project.legacy_context}", "history", True)
@@ -1532,7 +1569,7 @@ def _snapshot_operations(items: Mapping[str, str], limit: int) -> list[dict[str,
 
 
 # What a rotation snapshot carries per list. Each list keeps the tail a reader
-# can see — except blockers: the session handoff shows every open blocker, so a
+# can see — except blockers: the session handoff counts every open blocker, so a
 # tail of five silently dropped blockers nobody had closed. A hundred is the
 # event schema's own bound for the field. See
 # `docs/research/2026-09-17-a-journal-line-ends-at-a-newline.md`.
