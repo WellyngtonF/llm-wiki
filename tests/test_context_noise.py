@@ -94,8 +94,8 @@ def test_useful_signal_preserved(injected_context: str):
 
 
 def test_context_size_reasonable(injected_context: str):
-    """Sanity: injected context fits in a reasonable budget (≤ 4 KB)."""
-    assert 0 < len(injected_context) <= 4000, (
+    """Sanity: injected context fits in a reasonable budget (≤ 4.7 KB)."""
+    assert 0 < len(injected_context) <= 4700, (
         f"injected context size outside expected range: {len(injected_context)} chars"
     )
 
@@ -352,7 +352,7 @@ def test_direct_session_start_routes_semantic_items_through_compiler(monkeypatch
             "health": ("health", True),
             "advisory": ("handoff", False),
         },
-        ("evidence", "history"),
+        ("history", "evidence"),
     )
 
 
@@ -539,7 +539,7 @@ def test_recovered_handoff_routes_through_compiler_as_mandatory(monkeypatch):
         {"emergency_byte_cap": captured["budget"].available_input_tokens},
         ("handoff", True),
         False,
-        "history",
+        "evidence",
     )
 
 

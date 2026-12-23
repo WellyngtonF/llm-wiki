@@ -55,9 +55,10 @@ MAX_PROJECTION_BYTES = 1024 * 1024
 MAX_JOURNAL_EVENTS = 1000
 SESSION_START_RECOVERY_SECONDS = 0.25
 MAX_PROJECT_HANDOFF_CHARS = 2400
-# What the open blockers may take of a session's context. They are mandatory there, and
-# every failed command is one, so an unbounded list costs the session its whole memory.
-HANDOFF_BLOCKER_BYTES = 1000
+# Bytes the open blockers may take of a session's context: about three failures. They are
+# mandatory there, and every failed command is one, so an unbounded list costs the
+# session its whole memory.
+HANDOFF_BLOCKER_BYTES = 700
 FAILED_COMMAND_PREFIX = "failed:"
 # Most failed commands are one-off and never run again, so nothing ever closes them.
 # After a day a failure says little about the work now, and the session does not read it.
@@ -522,6 +523,9 @@ def _require_handoff_bounds(project: ProjectProjection, max_actions: int) -> int
 
 
 def _handoff_line(item_id: str, value: str) -> str:
+    # A failure's id is the start of the command its value already quotes.
+    if item_id.startswith(FAILED_COMMAND_PREFIX):
+        return f"- {value}"
     return f"- `{item_id}`: {value}"
 
 

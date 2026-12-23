@@ -30,10 +30,17 @@ Versioning follows [Semantic Versioning](https://semver.org/).
   nightly completes the few that do not, and the records already cut whose transcript
   still exists.
 
+- **A session starts with the latest entry of its own project's daily log.** The excerpt
+  was always the first section to be left out, and it came from whichever project wrote
+  last. It now comes from the session's project, without the tool-call lines other
+  sessions append to the same entry. Its room comes from text that said less: a health
+  finding is one sentence, a failed command is quoted once, and the index goes before the
+  daily log. The ceiling is 4,700 characters instead of 4,000.
+
 - **A session gets its memory however many commands failed before it.** Every failed
   command is an open blocker, and the start of a session carried all of them as text it
   could not leave out. About twenty were enough to pass the budget, and the session then
-  got an error instead of its context. Blockers now take at most about 1,000 bytes: those
+  got an error instead of its context. Blockers now take at most about 700 bytes: those
   an agent recorded first, then the failures of the last 24 hours, newest first, and a
   line that says how many more are in the project's journal. Nothing closes a failed
   command, so failures from weeks ago read as current problems.
@@ -132,6 +139,10 @@ Versioning follows [Semantic Versioning](https://semver.org/).
   (ADR 0014), so the hooks read the whole ledger less often.
 
 ### Fixed
+
+- **A night that succeeded is no longer reported as failed.** The nightly writes its health
+  report one step before it records its success, so every session after a good night read
+  "Last nightly maintenance failed". Session start now takes that from the live state.
 
 - **Codex hooks work when an app starts Codex.** Codex runs a hook in a login shell, which
   does not read `.zshrc`, so `$LLM_WIKI_ROOT` was empty under T3 Code and every hook

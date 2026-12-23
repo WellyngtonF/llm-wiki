@@ -976,9 +976,9 @@ def test_unix_installer_is_executable_in_git():
 # Writes that reach a daily log: an open() on a daily path, a write through
 # DAILY_DIR, or a call into the shared appender. `append.*daily` used to be one
 # of these patterns and matched any line where an unrelated `.append(` happened
-# to sit beside a `daily_id` argument.
+# to sit beside a `daily_id` argument. An `open("rb")` only reads and is not one.
 _DAILY_WRITE_PATTERN = re.compile(
-    r"daily[\w.]*\.open\s*\(|DAILY_DIR.*\.write|append_daily\s*\("
+    r"daily[\w.]*\.open\s*\((?!\"rb\"\))|DAILY_DIR.*\.write|append_daily\s*\("
 )
 _DAILY_LOCK_MARKERS = ("append_daily", "locked_append")
 _DAILY_INFRASTRUCTURE = ("daily_log_append.py", "memory_state.py")
