@@ -38,6 +38,12 @@ Versioning follows [Semantic Versioning](https://semver.org/).
   A prompt may give 24 lessons instead of 8.
   The step may start new calls for 900 seconds instead of 180.
 
+- **One answer the consolidation cannot use no longer stops the night** (ADR 0026). An
+  answer refused because it looks like it holds a secret ended the whole step, and every
+  older day waited. It is now asked for once more and then left for the next night, while
+  the run goes on. The step still stops, and fails, when two prompts in a row get no
+  answer at all.
+
 - **The code index, the lint, the hooks and search do the same work for less.** Every
   output was compared with the previous one and is the same.
   - The code index of this repository takes 37 s instead of 229 s. A finished

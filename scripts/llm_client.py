@@ -364,11 +364,15 @@ def _input_count(usage: TokenUsage, pre_call_count: TokenCount) -> TokenCount:
     return pre_call_count
 
 
+# The provider answered, and its answer holds something that looks like a secret.
+OUTPUT_BLOCKED = "dlp_output_blocked"
+
+
 def _unsafe_output_failure(text: str, policy: object) -> str | None:
     try:
         require_safe_model_output(text, policy)
     except DLPContentBlocked:
-        return "dlp_output_blocked"
+        return OUTPUT_BLOCKED
     except Exception:  # noqa: BLE001 - scanner failure must block publication
         return "dlp_scan_error"
     return None
@@ -630,15 +634,19 @@ def _stopped_chain(descriptor: object) -> None:
     )
 
 
-def call_llm_result(
+def call_llm_outcome(
     prompt: str, system_prompt: str = "", max_tokens: int = 2000
 ) -> LLMResult | None:
-    """Return the successful provider outcome with its resolved identity."""
+    """The answer of the first provider that gave one, or the last failure.
+
+    None when there was nothing to ask, or nobody to ask.
+    """
     if _llm_prompt_is_empty(prompt):
         return None
 
     forced = forced_provider()
     lineage: tuple[str, ...] = ()
+    result: LLMResult | None = None
     for candidate in provider_candidates(forced, max_tokens=max_tokens):
         descriptor = replace(candidate, fallback_from=lineage)
         result = call_candidate(
@@ -652,9 +660,31 @@ def call_llm_result(
         lineage += (_llm_fallback_item(result),)
         if chain_stops_after(result.failure_class):
             _stopped_chain(descriptor)
-            return None
+            return result
 
-    return None
+    return result
+
+
+def call_llm_result(
+    prompt: str, system_prompt: str = "", max_tokens: int = 2000
+) -> LLMResult | None:
+    """Return the successful provider outcome with its resolved identity."""
+    result = call_llm_outcome(prompt, system_prompt, max_tokens)
+    if result is None or not _llm_result_is_terminal(result, forced_provider()):
+        return None
+    return result
+
+
+def answer_was_blocked(result: LLMResult | None) -> bool:
+    """Whether some provider answered and the DLP boundary refused the answer.
+
+    That failure belongs to the prompt, not to the provider: the next prompt may
+    well be answered.
+    """
+    if result is None or result.text is not None:
+        return False
+    failures = (*result.descriptor.fallback_from, _llm_fallback_item(result))
+    return any(item.endswith(f":{OUTPUT_BLOCKED}") for item in failures)
 
 
 def call_llm(prompt: str, system_prompt: str = "", max_tokens: int = 2000) -> str | None:
